@@ -55,6 +55,7 @@ const FRAG = /* glsl */ `
   uniform vec3 uDeep;
   uniform vec3 uGlint;
   uniform float uGlintNear;
+  uniform float uOvercast;
   uniform vec3 uFogColor;
   uniform float uFogNear;
   uniform float uFogFar;
@@ -110,13 +111,19 @@ const FRAG = /* glsl */ `
     vec3 hv = normalize(viewDir + uSunDir);
     float spec = pow(max(dot(n, hv), 0.0), 220.0) * 1.6 * mix(1.0, uGlintNear, waveAmt);
     float sparkle = pow(max(dot(n, hv), 0.0), 36.0) * 0.25 * waveAmt * uGlintNear;
-    vec3 col = base + (spec + sparkle) * uGlint;
+    // Under a continuous deck the water reflects a grey sky and the
+    // direct solar reflection disappears. Keep the swell visible in diffuse light.
+    vec3 greySea = mix(base*0.36, uFogColor, 0.10 + 0.20*fres + 0.06*n.y);
+    vec3 col = mix(base, greySea, uOvercast) + (spec + sparkle) * uGlint * (1.0-uOvercast);
 
     // the SAME falloff as the scene fog (sky.ts: smoothstep on the radial
     // distance) — terrain and water must fade identically or the boundary
     // between them reads as a "map edge"
     float fog = smoothstep(uFogNear, uFogFar, dist);
     col = mix(col, uFogColor, fog);
+    vec3 weatherRay = rel;
+    bool weatherSurface = true;
+    // WEATHER_RAY
     gl_FragColor = vec4(col, 1.0);
   }
 `;
@@ -148,6 +155,7 @@ export class Water {
         uDeep: { value: new THREE.Color(preset?.waterDeep ?? 0x0a3550) },
         uGlint: { value: new THREE.Vector3(...(preset?.glint ?? [1.0, 0.92, 0.75])) },
         uGlintNear: { value: preset?.glintNear ?? 1 },
+        uOvercast: { value: 0 },
         uFogColor: { value: fogColor.clone() },
         uFogNear: { value: 2000 },
         uFogFar: { value: 7000 },
@@ -177,8 +185,9 @@ export class Water {
   }
 
   /** The haze colour changes with the weather around the eye (sky.setAir). */
-  setFogColor(c: THREE.Color): void {
+  setFogColor(c: THREE.Color, overcast: number): void {
     (this.mat.uniforms.uFogColor.value as THREE.Color).copy(c);
+    this.mat.uniforms.uOvercast.value = overcast;
   }
 
   setFogRange(near: number, far: number): void {

@@ -196,3 +196,25 @@ const mkInp = (o = {}) => ({
   assert.ok(!s2.crashed && s2.pos.y > 8 + sk.gearHeight + 30, 'tailwind take-off never climbed away');
   console.log(`  ✓ tail still flies with air from ahead: tail-dragger's tail rises ${((fal.groundPitch - minPitch) * 57.3).toFixed(0)}° on the roll; 8 kt tailwind take-off climbs out in ${t2.toFixed(0)} s`);
 }
+
+// Same motion relative to the air, in a rising air mass: aerodynamic response
+// must agree, while the aircraft keeps the extra inertial climb velocity.
+for (const id of ['skylark', 'jetranger']) {
+  const spec = specById(id);
+  const fly = (windY) => {
+    const s = createState();
+    spawnOnRunway(spec, s, flat);
+    s.pos.y = 500;
+    s.vel.set(0, -1 + windY, -35);
+    s.onGround = false;
+    setWind(0, 0, windY);
+    stepFlight(spec, s, mkInp({ throttle: 0.65 }), dt, flat);
+    return s;
+  };
+  const calm = fly(0), rising = fly(3);
+  assert.ok(Math.abs(calm.airspeed - rising.airspeed) < 1e-8);
+  assert.ok(Math.abs(calm.gForce - rising.gForce) < 1e-8);
+  assert.ok(Math.abs(rising.vel.y - calm.vel.y - 3) < 1e-8);
+  setWind(0, 0);
+  console.log('  ✓ ' + id + ' uses vertical air velocity for aerodynamic loads and inertial velocity for climb');
+}

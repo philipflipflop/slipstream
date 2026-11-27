@@ -21,6 +21,7 @@ export class SoundEngine {
   private whine!: OscillatorNode;
   private whineGain!: GainNode;
 
+  private rainGain!: GainNode;
   private windGain!: GainNode;
   private windFilter!: BiquadFilterNode;
 
@@ -155,6 +156,18 @@ export class SoundEngine {
     windSrc.connect(this.windFilter).connect(this.windGain).connect(this.master);
     windSrc.start();
 
+    const drops = ctx.createBufferSource();
+    drops.buffer = this.noiseBuf;
+    drops.loop = true;
+    const rainFilter = ctx.createBiquadFilter();
+    rainFilter.type = 'bandpass';
+    rainFilter.frequency.value = 2600;
+    rainFilter.Q.value = 0.65;
+    this.rainGain = ctx.createGain();
+    this.rainGain.gain.value = 0;
+    drops.connect(rainFilter).connect(this.rainGain).connect(this.master);
+    drops.start();
+
     // --- stall beeper ---
     this.stallOsc = ctx.createOscillator();
     this.stallOsc.type = 'square';
@@ -183,7 +196,7 @@ export class SoundEngine {
   silence(): void {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
-    for (const g of [this.engineGain, this.jetNoiseGain, this.whineGain, this.windGain, this.stallGain]) {
+    for (const g of [this.engineGain, this.jetNoiseGain, this.whineGain, this.windGain, this.rainGain, this.stallGain]) {
       g.gain.setTargetAtTime(0, t, 0.12);
     }
   }
@@ -193,7 +206,7 @@ export class SoundEngine {
    *  master warning (terrain / gear / overspeed): a two-tone whoop. */
   update(
     throttle: number, thrustFrac: number, airspeed: number, stalled: boolean,
-    time: number, nr = 1, horn = false, alarm = false, live = 1,
+    time: number, nr = 1, horn = false, alarm = false, live = 1, rain = 0,
   ): void {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
@@ -234,6 +247,7 @@ export class SoundEngine {
       this.whineGain.gain.setTargetAtTime((0.004 + spool * 0.012) * lv, t, 0.15);
     }
 
+    this.rainGain.gain.setTargetAtTime(rain * 0.17, t, 0.22);
     const w = clamp(airspeed / 180, 0, 1.4);
     this.windGain.gain.setTargetAtTime(w * w * 0.34, t, 0.12);
     this.windFilter.frequency.setTargetAtTime(250 + w * 2400, t, 0.15);

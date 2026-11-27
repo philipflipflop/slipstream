@@ -9,7 +9,7 @@ import './styles.css';
 
 import { WorldGen, AIRPORTS, WORLDS, WorldTheme, AirfieldDef } from './world/heightfield';
 import { daylightById, DAYLIGHTS, DaylightPreset, TimeOfDay } from './world/daylight';
-import { weatherById, weatherVisibility, beneath, WEATHERS, WeatherPreset } from './world/weather';
+import { weatherById, sampleWind, windShelter, beneath, WEATHERS, WeatherPreset } from './world/weather';
 import { CloudDeckView, Rain } from './world/clouds';
 import { TerrainManager, CHUNK_SIZE } from './world/terrain';
 import { visibility, GROUND_VIEW, HAZE_NEAR } from './world/lod';
@@ -39,7 +39,7 @@ import { Hud, HudData } from './ui/hud';
 import { Minimap } from './ui/minimap';
 import { Screens, DebriefStats, LandingReport } from './ui/screens';
 import { loadSave, persist, Quality } from './save';
-import { clamp, damp, MS_TO_KT, M_TO_FT, wrapAngle } from './core/math';
+import { clamp, damp, MS_TO_KT, M_TO_FT, wrapAngle, makeRng } from './core/math';
 
 type GameState = 'boot' | 'menu' | 'flying' | 'paused' | 'crashed' | 'victory';
 
@@ -123,7 +123,14 @@ class Game {
   private rain: Rain | null = null;
   /** clear-air visibility, smoothed — the weather acts on top of it, at once */
   private hazeFar = 7000;
-  private cloudCol = new THREE.Color();
+  private weatherTime = 0;
+  private flightSeed = 0;
+  private flightNumber = 0;
+  private localWind = { x: 0, y: 0, z: 0 };
+  private windPoint = new THREE.Vector2();
+  private previousEye = new THREE.Vector3();
+  private eyeVelocity = new THREE.Vector3();
+  private eyeMode = '';
 
   // ILS receiver: auto-tunes the best runway end ahead about once a second
   // and then HOLDS the station like a real tuned radio; I toggles it off
@@ -153,6 +160,9 @@ class Game {
   private lodTint = false;
   private fps = 0;
   private fpsFrames = 0;
+  private maxPixelRatio = 1;
+  private slowSeconds = 0;
+  private fastSeconds = 0;
   private fpsT0 = 0;
 
   constructor() {
@@ -161,6 +171,7 @@ class Game {
     // world theme: ?world= overrides the saved choice (smoke tests)
     const worldParam = new URLSearchParams(location.search).get('world') as WorldTheme | null;
     const theme = worldParam && WORLDS.some((w) => w.id === worldParam) ? worldParam : this.save.world;
+    this.save.world = theme;
     this.gen = new WorldGen(undefined, theme);
 
     // time of day: ?tod= overrides the saved choice (smoke tests)
@@ -197,10 +208,9 @@ class Game {
     this.renderer.toneMappingExposure = 1.05;
     document.getElementById('app')!.appendChild(this.renderer.domElement);
 
-    this.sky = new Sky(this.scene, touch ? 26 : 56, this.daylight, this.wx);
+    this.sky = new Sky(this.scene, this.daylight, this.wx, this.coarseDepth);
     this.deck = new CloudDeckView(
-      this.scene, this.wx, this.sky.fogColor, this.sky.cloudLit, this.sky.cloudShade, this.sky.sunDir,
-      touch || this.save.quality === 'low' ? 44 : 64,
+      this.wx, this.sky.fogColor, this.sky.cloudLit, this.sky.cloudShade, this.sky.sunDir, this.heightFn,
     );
     if (this.wx.rain > 0) this.rain = new Rain(this.scene, touch ? 500 : 1500, new THREE.Color(0.78, 0.82, 0.88));
     this.scene.fog = new THREE.Fog(this.sky.sceneFogColor, 2500, 7000);
@@ -223,7 +233,7 @@ class Game {
     this.range.onHit = (hits, total) => this.screens.toast(`TARGET DOWN — ${hits}/${total}`);
     this.range.onClear = () => this.screens.toast('RANGE CLEAR — ALL TARGETS DESTROYED');
     this.range.solid = (x, y, z) => this.obstacles.solidAt(x, y, z) || this.traffic.hit(x, y, z, 0) !== null;
-    setTurbulence(this.wx.turb); // light chop down low in fair weather; tests run with 0
+    setTurbulence(this.wx.turb * 0.45); // residual angular buffet supplements the spatial air velocity
 
     this.aircraft = new Aircraft(specById(this.save.aircraft));
     this.aircraft.addExteriorLights(this.daylight.landingLight);
@@ -263,9 +273,10 @@ class Game {
     if (acParam && acParam !== this.save.aircraft) {
       this.save.aircraft = acParam;
       this.swapAircraft(acParam);
-      this.screens.refreshMenu();
     }
+    this.screens.refreshMenu();
 
+    this.deck.watch(this.scene);
     this.wireUi();
     this.applyQuality(this.save.quality);
     this.applySettings();
@@ -321,31 +332,21 @@ class Game {
     s.onFly = () => (this.save.mode === 'job' ? this.openJobs() : this.startFlight());
     s.onAircraft = (id) => this.swapAircraft(id);
     s.onMode = () => { persist(this.save); };
-    s.onWorld = (w) => {
-      // a world swap regenerates literally everything — a clean reload is
-      // simpler and leak-proof compared to disposing the whole scene graph
-      this.save.world = w;
+    const reloadPreset = (key: 'world' | 'tod' | 'wx'): void => {
       persist(this.save);
-      location.reload();
+      const url = new URL(location.href);
+      if (url.searchParams.has(key)) url.searchParams.set(key, this.save[key]);
+      location.replace(url.href);
     };
-    s.onTod = (t) => {
-      // same story: the palette threads through shaders, materials and
-      // lights fixed at construction — reload and come back re-lit
-      this.save.tod = t;
-      persist(this.save);
-      location.reload();
-    };
-    s.onWeather = (w) => {
-      // the weather picks the sky's palette, the cloud deck and the light
-      this.save.wx = w;
-      persist(this.save);
-      location.reload();
-    };
+    s.onWorld = w => { this.save.world = w; reloadPreset('world'); };
+    s.onTod = t => { this.save.tod = t; reloadPreset('tod'); };
+    s.onWeather = w => { this.save.wx = w; reloadPreset('wx'); };
     s.onSettings = () => { this.applyQuality(this.save.quality); this.applySettings(); persist(this.save); };
     s.onResume = () => {
       if (this.state === 'paused') this.resume();
       else if (this.state === 'flying') this.pause();
     };
+    s.onRepeatApproach = () => this.startFlight(true);
     s.onRestart = () => {
       this.sound.uiClick();
       if (this.save.mode === 'job') this.openJobs();
@@ -408,7 +409,7 @@ class Game {
       this.screens.toast(f === 0 ? 'FLAPS UP' : `FLAPS ${f}`);
     });
     this.input.on('reset', () => {
-      if (this.state === 'flying' || this.state === 'crashed') this.startFlight();
+      if (this.state === 'flying' || this.state === 'crashed') this.startFlight(this.save.mode === 'approach');
     });
     this.input.on('autopilot', () => this.toggleAutopilot());
     this.input.on('approach', () => this.toggleApproach());
@@ -590,21 +591,19 @@ class Game {
   /* ------------------------------------------------ settings ---- */
 
   private applyQuality(q: Quality): void {
-    const dpr = window.devicePixelRatio || 1;
+    this.deck.setQuality(isTouchDevice() || q === 'low');
+    this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, q === 'low' ? 1 : 2);
+    this.renderer.setPixelRatio(this.maxPixelRatio);
+    this.slowSeconds = this.fastSeconds = 0;
     if (q === 'low') {
-      this.renderer.setPixelRatio(Math.min(dpr, 1));
       this.renderer.shadowMap.enabled = false;
       this.sky.setShadows(false);
       this.terrain.buildBudget = 1;
     } else if (q === 'medium') {
-      // phones run dpr 3 — capping lower upscales shorelines into sub-pixel
-      // scintillation (edge twinkle), so medium renders at up to 2
-      this.renderer.setPixelRatio(Math.min(dpr, 2));
       this.renderer.shadowMap.enabled = true;
       this.sky.setShadows(true);
       this.terrain.buildBudget = 2;
     } else {
-      this.renderer.setPixelRatio(Math.min(dpr, 2));
       this.renderer.shadowMap.enabled = true;
       this.sky.setShadows(true);
       this.terrain.buildBudget = 2;
@@ -654,35 +653,35 @@ class Game {
    * so no two approaches are the same; races and autofly smoke tests stay
    * calm so times and trajectories are comparable. ?wind=hdg,kt overrides.
    */
-  private rollWind(appr: IlsApproach | null = null): void {
+  private rollWind(appr: IlsApproach | null, random: () => number, baseline: boolean): void {
     const p = new URLSearchParams(location.search).get('wind');
     if (p) {
       const [h, k] = p.split(',').map(Number);
       this.windFromDeg = ((h || 0) % 360 + 360) % 360;
       this.windKt = Math.max(0, k || 0);
-    } else if (appr && !this.autoFly) {
+    } else if (appr && !baseline) {
       // Final Approach: always something to fly — a head/crosswind from
-      // 25–110° off the runway heading, either side (never a tailwind)
-      const off = (25 + Math.random() * 85) * (Math.random() < 0.5 ? -1 : 1);
+      // 25–85° off the runway heading, either side (never a tailwind)
+      const off = (25 + random() * 60) * (random() < 0.5 ? -1 : 1);
       const from = (appr.course * 180) / Math.PI + off;
       this.windFromDeg = Math.round(((from % 360) + 360) % 360);
-      this.windKt = Math.round(Math.max(4, this.wx.wind[0]) + Math.random() * (Math.max(16, this.wx.wind[1]) - Math.max(4, this.wx.wind[0])) * (this.wx.wind[1] > 16 ? 1 : 0.75));
+      this.windKt = Math.round(this.wx.wind[0] + random() * (this.wx.wind[1] - this.wx.wind[0]));
     } else if (this.save.mode === 'race' || this.autoFly) {
       this.windFromDeg = 0;
       this.windKt = 0;
     } else {
       // the weather sets how hard it blows
-      this.windFromDeg = Math.floor(Math.random() * 360);
-      this.windKt = Math.round(this.wx.wind[0] + Math.random() * (this.wx.wind[1] - this.wx.wind[0]));
+      this.windFromDeg = Math.floor(random() * 360);
+      this.windKt = Math.round(this.wx.wind[0] + random() * (this.wx.wind[1] - this.wx.wind[0]));
     }
     const ms = this.windKt / MS_TO_KT;
     const rad = (this.windFromDeg * Math.PI) / 180;
     // wind vector points TOWARD from-heading + 180°
     this.windVX = -Math.sin(rad) * ms;
     this.windVZ = Math.cos(rad) * ms;
-    setWind(-Math.sin(rad) * ms, Math.cos(rad) * ms);
-    this.traffic.setWind(-Math.sin(rad) * ms, Math.cos(rad) * ms);
-    this.airport.setWind(rad, this.windKt);
+    setWind(this.windVX, this.windVZ);
+    this.traffic.setWind(this.windVX, this.windVZ);
+    this.airport.setWind(rad, this.windKt, (x, z) => this.surfaceKnots(x, z));
   }
 
   /**
@@ -796,7 +795,22 @@ class Game {
     }, this.debrief());
   }
 
-  private startFlight(): void {
+  private startFlight(repeat = false): void {
+    const seedParam = new URLSearchParams(location.search).get('seed');
+    const baseline = this.autoFly && seedParam === null;
+    if (!repeat) {
+      const base = seedParam !== null && Number.isFinite(Number(seedParam)) ? Number(seedParam) : this.autoFly ? 42 : null;
+      this.flightSeed = base === null ? Math.floor(Math.random() * 4294967296) : (base + this.flightNumber) >>> 0;
+      this.flightNumber++;
+    }
+    const random = makeRng(this.flightSeed);
+    this.deck.reset(this.flightSeed);
+    this.weatherTime = 0;
+    this.eyeMode = '';
+    this.rain?.reset();
+    this.lastApprPhase = 'off';
+    if (this.save.mode === 'approach') { this.ilsOn = true; this.route.engaged = false; }
+    this.prevSinkRate = 0;
     this.sound.init();
     this.input.resetForFlight();
     // Final Approach: one of the spawn field's runway ends, a few
@@ -805,18 +819,19 @@ class Game {
     if (this.save.mode === 'approach') {
       const apps: IlsApproach[] = [];
       approachesOf(this.spawnField, apps);
-      appr = apps[this.autoFly ? 0 : Math.floor(Math.random() * apps.length)];
+      appr = apps[baseline ? 0 : Math.floor(random() * apps.length)];
     }
-    this.rollWind(appr);
+    this.rollWind(appr, random, baseline);
+    this.deck.setTime(0, this.windVX, this.windVZ);
     if (appr) {
       const spec = this.aircraft.spec;
       const heli = spec.engine === 'heli';
       const dist = heli ? 1800 : clamp(approachSpeed(spec, 2 / 3) * 70, 3500, 8000);
-      const jitter = this.autoFly ? 0 : 1;
+      const jitter = baseline ? 0 : 1;
       const set = this.aircraft.resetOnApproach(
         appr, dist, 2 / 3,
-        (Math.random() - 0.5) * dist * 0.05 * jitter,
-        (Math.random() - 0.5) * 40 * jitter,
+        (random() - 0.5) * dist * 0.05 * jitter,
+        (random() - 0.5) * 40 * jitter,
       );
       this.input.controls.throttle = set.throttle;
       this.input.setFlapsStep(Math.round(set.flaps * 3));
@@ -827,7 +842,7 @@ class Game {
     // player has just been put
     this.traffic.clearMovements(this.spawnField.x, this.spawnField.z);
     this.sound.setEngineKind(this.aircraft.spec.engine);
-    this.flightCam.set('chase');
+    this.flightCam.resetForFlight(new URLSearchParams(location.search).get('cam') === 'cockpit' ? 'cockpit' : 'chase');
     this.stats = { flightTime: 0, distanceKm: 0, maxAltFt: 0, maxSpdKt: 0 };
     this.raceTime = 0;
     this.raceRunning = false;
@@ -875,7 +890,8 @@ class Game {
     this.touch?.show(true);
     this.touch?.setThrottle(this.input.controls.throttle);
     const windTxt = this.windText();
-    const sky = this.skyText();
+    const f = this.spawnField;
+    const sky = ' · ' + this.deck.report(appr?.thrX ?? f.x, f.elev, appr?.thrZ ?? f.z, appr?.course ?? f.heading);
     this.screens.toast(
       this.job
         ? `${this.job.title} → ${this.job.to.name} · ${(this.job.distance / 1000).toFixed(0)} KM ON ${String(this.job.bearing).padStart(3, '0')}° · ${windTxt}${sky}`
@@ -889,19 +905,18 @@ class Game {
   }
 
   /** The wind as the tower says it. */
-  private windText(): string {
-    return this.windKt > 0
-      ? `WIND ${String(this.windFromDeg).padStart(3, '0')}° AT ${this.windKt} KT`
-      : 'WIND CALM';
+  private arrivalReport = (app: IlsApproach): string =>
+    this.windText(this.surfaceKnots(app.thrX, app.thrZ)) + ' · ' +
+    this.deck.report(app.thrX, app.elev, app.thrZ, app.course);
+
+  private surfaceKnots(x: number, z: number): number {
+    return Math.round(this.windKt * (1 - windShelter(x, z, this.windVX, this.windVZ, this.heightFn)));
   }
 
-  /** The sky as the tower says it ("" in fair weather). */
-  private skyText(): string {
-    const d = this.wx.deck;
-    if (!d) return '';
-    if (this.wx.id === 'fog') return ` · FOG, VISIBILITY ${this.wx.vis} M`;
-    const ft = (Math.round((d.base * M_TO_FT) / 100) * 100).toLocaleString('en-US');
-    return ` · ${this.wx.rain > 0 ? 'RAIN, ' : ''}${d.cover < 0.99 ? 'BROKEN' : 'OVERCAST'} ${ft} FT`;
+  private windText(kt = this.surfaceKnots(this.spawnField.x, this.spawnField.z)): string {
+    return kt > 0
+      ? `WIND ${String(this.windFromDeg).padStart(3, '0')}° AT ${kt} KT`
+      : 'WIND CALM';
   }
 
   /** A field with a tower: internationals and the regional fields. */
@@ -974,8 +989,10 @@ class Game {
     this.minimap.show(false);
     this.touch?.show(false);
     const id = this.aircraft.spec.id;
-    const wind = this.windKt > 0
-      ? `${String(this.windFromDeg).padStart(3, '0')}° / ${this.windKt} KT`
+    const p = this.aircraft.state.pos;
+    const kt = this.surfaceKnots(p.x, p.z);
+    const wind = kt > 0
+      ? `${String(this.windFromDeg).padStart(3, '0')}° / ${kt} KT`
       : 'CALM';
     const l = this.lastLanding;
     if (!l) {
@@ -1118,6 +1135,25 @@ class Game {
 
   /* ------------------------------------------------ frame ---- */
 
+  private adaptResolution(elapsed: number): void {
+    if (this.state !== 'flying' || document.hidden || elapsed > 3) {
+      this.slowSeconds = this.fastSeconds = 0;
+      return;
+    }
+    this.slowSeconds = this.fps < 30 ? this.slowSeconds + elapsed : 0;
+    this.fastSeconds = this.fps >= 50 ? this.fastSeconds + elapsed : 0;
+    const current = this.renderer.getPixelRatio();
+    let next = current;
+    if (this.slowSeconds >= 2) {
+      const floor = Math.min(this.maxPixelRatio, Math.max(0.5, 900/Math.max(innerWidth,innerHeight)));
+      next = Math.max(floor,current*0.82);
+    } else if (this.fastSeconds >= 12) {
+      next = Math.min(this.maxPixelRatio,current/0.90);
+    } else return;
+    this.slowSeconds = this.fastSeconds = 0;
+    if (next !== current) this.renderer.setPixelRatio(next);
+  }
+
   private frame(): void {
     this.timer.update();
     // frame-rate telemetry (autofly title)
@@ -1125,6 +1161,7 @@ class Game {
     const now = performance.now();
     if (now - this.fpsT0 >= 1000) {
       this.fps = Math.round((this.fpsFrames * 1000) / (now - this.fpsT0));
+      this.adaptResolution((now-this.fpsT0)/1000);
       this.fpsFrames = 0;
       this.fpsT0 = now;
     }
@@ -1154,39 +1191,19 @@ class Game {
       Math.max(this.terrain.viewLimit(), this.baseFogFar),
     );
     this.hazeFar = clamp(damp(this.hazeFar, farT, 0.8, dt), 200, 240000);
-    // WEATHER acts on the clear-air figure, and at once (the damping above
-    // is for the slow breathing of haze with height — entering cloud is not
-    // slow): beneath the deck the weather's visibility, inside it a few
-    // hundred metres, and the light and sky colour of wherever the eye is.
-    const eye = this.flightCam.camera.position;
-    const deckDef = this.wx.deck;
-    const dens = this.deck.densityAt(eye.x, eye.y, eye.z);
-    const under = beneath(deckDef, eye.y);
-    fog.far = weatherVisibility(this.wx, this.hazeFar, eye.y, dens);
-    fog.near = fog.far * (this.baseFogNear / this.baseFogFar) * (1 - 0.9 * dens);
-    if (deckDef) {
-      // the murk is as bright as the sunlight that gets down to the eye
-      this.cloudCol.lerpColors(this.sky.cloudShade, this.sky.cloudLit, this.deck.lightAt(eye.x, eye.y, eye.z) * 0.9);
-    }
-    // what veils the view when cloud has cut the visibility IS cloud: the
-    // haze takes the cloud's colour by the share of the range it has taken,
-    // not by its density (a wisp at the sunlit top hazed everything below
-    // toward horizon-grey: dark blotches while skimming the tops)
-    const clearFar = dens > 0 ? weatherVisibility(this.wx, this.hazeFar, eye.y, 0) : fog.far;
-    this.sky.setAir(under, dens, this.cloudCol, clamp(1 - fog.far / clearFar, 0, 1));
+    // Distant haze conceals the streaming limit. Local weather integrates
+    // along each surface ray independently of that clear-air range.
+    const layer = this.wx.deck;
+    const under = beneath(layer, st.pos.y);
+    const cap = this.wx.id === 'overcast' || this.wx.id === 'broken' ? this.wx.vis : Infinity;
+    fog.far = this.hazeFar + (Math.min(this.hazeFar, cap) - this.hazeFar) * under;
+    fog.near = fog.far * HAZE_NEAR;
+    this.sky.setAir(this.wx.id === 'fog' ? 0 : under);
     fog.color.copy(this.sky.sceneFogColor);
-    this.water.setFogColor(this.sky.fogColor);
+    this.water.setFogColor(this.sky.fogColor, layer?.cover === 1 && this.wx.id !== 'fog' ? this.wx.grey : 0);
     this.terrain.hazeFar = fog.far;
     this.water.setFogRange(fog.near, fog.far);
-    this.deck.update(eye, fog.near, fog.far, dt, this.windVX, this.windVZ);
-    if (this.rain) {
-      // rain falls from the deck: none once you are up in the top of it
-      const wet = deckDef ? 1 - clamp((eye.y - (deckDef.top - 400)) / 300, 0, 1) : 1;
-      this.rain.update(eye, st.vel, this.wx.rain * wet, dt, this.windVX, this.windVZ);
-    }
-
-    this.water.update(this.simTime, this.flightCam.camera.position);
-    this.sky.update(st.pos, fog.far, dt);
+    this.sky.update(st.pos);
     this.airport.update(this.simTime, st.pos.x, st.pos.z, st.pos.y);
     // NPC traffic: parked aircraft everywhere; the airborne layer stays out
     // of Ring Rush so the course reads clean
@@ -1242,7 +1259,20 @@ class Game {
       this.state !== 'boot'
     );
 
-    this.renderer.render(this.scene, this.flightCam.camera);
+    // The view is now final for this frame, including cockpit and orbit moves.
+    const eye = cam.position;
+    this.deck.update(cam, fog.near, fog.far);
+    this.water.update(this.simTime, eye);
+    if (this.rain) {
+      this.eyeVelocity.set(0, 0, 0);
+      if (this.eyeMode === this.flightCam.mode && dt > 0) this.eyeVelocity.subVectors(eye, this.previousEye).divideScalar(dt);
+      this.previousEye.copy(eye);
+      this.eyeMode = this.flightCam.mode;
+      this.rain.update(eye, this.eyeVelocity, this.deck.rainAt(eye.x, eye.y, eye.z),
+        this.state === 'paused' ? 0 : dt, this.localWind.x, this.localWind.z);
+    }
+    this.deck.prepare(this.renderer, cam);
+    this.renderer.render(this.scene, cam);
   }
 
   private bootFrame(): void {
@@ -1276,6 +1306,7 @@ class Game {
                 s.pos.y - Math.max(this.gen.heightAt(s.pos.x, s.pos.z), 0) - this.aircraft.spec.gearHeight,
               );
             }
+            this.updateFlightWind(step);
             this.aircraft.update(this.input.controls, step, this.heightFn);
             if (this.aircraft.state.crashed) break;
           }
@@ -1342,6 +1373,19 @@ class Game {
     cam.lookAt(_menuTarget);
     cam.fov = 50;
     cam.updateProjectionMatrix();
+  }
+
+  private updateFlightWind(dt: number): void {
+    this.weatherTime += dt;
+    this.deck.setTime(this.weatherTime, this.windVX, this.windVZ);
+    const p = this.aircraft.state.pos;
+    const agl = p.y - Math.max(0, this.gen.heightAt(p.x, p.z));
+    this.deck.windCoordinates(p.x, p.z, this.windPoint);
+    sampleWind(this.wx, this.windVX, this.windVZ, agl, this.windPoint.x, this.windPoint.y, this.weatherTime, this.localWind,
+      agl < 850 ? windShelter(p.x, p.z, this.windVX, this.windVZ, this.heightFn) : 0, this.deck.rainAt(p.x, p.y, p.z));
+    // Calm runs keep the race and automated baseline repeatable.
+    if (this.windKt === 0 && (this.autoFly || this.save.mode === 'race')) this.localWind.y = 0;
+    setWind(this.localWind.x, this.localWind.z, this.localWind.y);
   }
 
   private flyFrame(dt: number): void {
@@ -1417,6 +1461,7 @@ class Game {
       }
     }
 
+    this.updateFlightWind(dt);
     this.aircraft.update(this.input.controls, dt, this.heightFn);
 
     // other traffic: onto the map, and to the tower — which clears you to
@@ -1436,11 +1481,11 @@ class Game {
         const app = this.ilsTuned && this.isTowered(this.ilsTuned) ? this.ilsTuned : null;
         const call = this.tower.update(
           dt, { x: st.pos.x, y: st.pos.y, z: st.pos.z, hdg: st.heading, onGround: st.onGround },
-          app, app ? this.traffic.runwayOccupied(app) : false, this.windText(), this.radioBuf, nAir,
+          app, app ? this.traffic.runwayOccupied(app) : false, this.arrivalReport, this.radioBuf, nAir,
         );
         if (call) {
           this.sound.radio();
-          this.screens.toast(call, 4600);
+          this.screens.toast(call, call.includes('CLEARED TO LAND') ? 6500 : 4600);
         }
       }
     }
@@ -1558,6 +1603,7 @@ class Game {
       heli && !st.onGround && st.rotorRpm < 0.9, // low-rotor-RPM horn
       this.warn !== null,
       1 - (this.input.controls.enginesOut ?? 0) / (this.aircraft.spec.engines ?? 1),
+      this.deck.rainAt(st.pos.x, st.pos.y, st.pos.z),
     );
     this.hud.draw(this.hudData(), dt);
     this.minimap.update(
@@ -1691,7 +1737,10 @@ class Game {
           ? 'ENG 1 OUT'
           : `ENG OUT · GLIDE ${Math.round(bestGlideSpeed(spec, st.pos.y) * MS_TO_KT)}`;
       })(),
-      wind: this.windKt > 0 ? { fromDeg: this.windFromDeg, kt: this.windKt } : null,
+      wind: this.windKt > 0 ? {
+        fromDeg: (Math.atan2(-this.localWind.x, this.localWind.z) * 180 / Math.PI + 360) % 360,
+        kt: Math.round(Math.hypot(this.localWind.x, this.localWind.z) * MS_TO_KT),
+      } : null,
       heli: spec.engine === 'heli'
         ? {
             trq: st.thrustFrac,

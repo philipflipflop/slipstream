@@ -49,17 +49,11 @@ how you find a runway at night.
 
 ### Weather
 
-Six skies from the hangar (or `?wx=clear|fair|broken|overcast|rain|fog`): **Clear**,
-**Fair** (scattered cumulus), **Broken** (a layer at 4,300 ft with gaps to fly through),
-**Overcast** (solid from 2,100 ft, sunshine on top at 5,000), **Rain** (cloudbase 1,000 ft,
-4 km in rain, gusty) and **Fog** (700 m at the surface, blue sky above 600 ft). The cloud
-is a real layer with a shape — an undulating top with cumulus standing out of it, a ragged
-base, wispy edges — drawn by marching each pixel's view ray through the same volume the
-aircraft flies through: beneath it the light is grey and you see what the weather allows,
-inside it you see a few hundred metres, skimming the tops you are in and out of them, and
-above it the sun is out over an undercast. Wind and
-turbulence follow the weather, the tower reads you the sky with your clearance, and the
-ILS finally has a job — in Rain the runway appears at about 1,000 ft, in Fog at the flare.
+Six presets are available in the hangar. **Clear** opens the horizon. **Fair** has scattered cumulus with rounded crowns, shaded flanks and shadows that travel across the land and sea. **Broken** has gaps around 4,300 ft. **Overcast** has a broader, smoother deck. **Rain** has a low cloud base and moving showers that you can see ahead, fly into, hear and leave behind.
+
+**Fog** pools in low coastal and sheltered terrain. Visibility in a dense bank is about 700 m, with clear gaps and blue sky above. A sightline down to a runway crosses a different amount of fog from a sightline along it. Markings lose contrast progressively and the runway lights carry farther than the pavement. Departure briefings and landing clearances sample the field, including cloud-base height above its own elevation.
+
+For a repeatable dawn flight, open [the Meridian fog approach](http://localhost:5173/?mode=approach&ac=skylark&world=archipelago&tod=dawn&wx=fog&seed=1&wind=035,3&cam=cockpit) with the default local dev server running and select **Take off**. **Repeat approach** in the pause or debrief screen restores the runway, starting offsets, wind and initial weather. **New approach** draws another setup. Press **R** during an approach to repeat it.
 
 ### ILS
 
@@ -78,12 +72,7 @@ approach in any aircraft, day or night.
 
 ### Wind
 
-Free flight rolls a light breeze each takeoff (3–15 kt from a random heading —
-the tower calls it on the clearance, the HUD shows it under groundspeed, and
-every windsock points with it). All aerodynamics run on air-relative velocity,
-so crosswind drift, crab angles, IAS/GS splits, into-wind hovering and
-wind-aware autorotations all just emerge. Races and smoke tests stay calm so
-times are comparable; `?wind=hdg,kt` forces a specific wind.
+Surface wind follows the weather preset. Sheltered ground sees less wind, and the flow strengthens and turns with height. Showers carry local gusts with a vertical component. The tower reports surface conditions and the HUD shows wind at the aircraft. Air-relative velocity drives fixed-wing and helicopter aerodynamics. Ring Rush uses calm prevailing wind for comparable times. `?wind=hdg,kt` sets the reference surface wind.
 
 ## Flying
 
@@ -277,8 +266,9 @@ keep the air to themselves.
   light low-altitude turbulence keeps cruise alive.
 - **Audio** is synthesized WebAudio: prop firing tone, jet spool noise, wind that swells
   with airspeed, stall beeper, touchdown thumps.
-- **Quality presets** (low/med/high) scale pixel ratio, shadows, view distance and cloud
-  count; the default is picked from device class.
+- **Quality presets** adjust shadows, view distance and cloud detail. During flight,
+  sustained drops below 30 fps lower the 3D drawing resolution. It rises again
+  when frame times allow. The instruments and menus use the display resolution.
 
 ### Dev/test URL parameters
 
@@ -287,6 +277,8 @@ keep the air to themselves.
 - `&ac=vector` — select aircraft (`skylark`, `islander`, `jetranger`, `falcon`, `vector`, `typhoon`, `meridian`, `a320`)
 - `&tod=night` — time of day (`dawn`, `day`, `dusk`, `night`)
 - `&wind=240,12` — force wind (heading it blows from, knots); free flight is random otherwise
+- `&seed=1` — reproduce the initial weather and approach setup
+- `&cam=cockpit` — start each flight in cockpit view
 - `&mode=race` — start in Ring Rush
 - `&touch=1` — force the touch UI on desktop
 - `&apt=1` — spawn at another fixed airfield (1 = Northgate, 2 = Highmoor, 3 = Westgate Intl, 4 = Osprey Intl)

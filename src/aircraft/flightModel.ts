@@ -92,7 +92,8 @@ export function setTurbulence(t: number): void { turbulence = t; }
  */
 let windX = 0;
 let windZ = 0;
-export function setWind(vx: number, vz: number): void { windX = vx; windZ = vz; }
+let windY = 0;
+export function setWind(vx: number, vz: number, vy = 0): void { windX = vx; windZ = vz; windY = vy; }
 
 // scratch (no per-frame allocation)
 const _qInv = new THREE.Quaternion();
@@ -125,7 +126,7 @@ export function stepFlight(
   }
 
   const rho = 1.225 * Math.exp(-Math.max(st.pos.y, 0) / 8500);
-  _vAir.set(st.vel.x - windX, st.vel.y, st.vel.z - windZ);
+  _vAir.set(st.vel.x - windX, st.vel.y - windY, st.vel.z - windZ);
   const V = _vAir.length();
   st.airspeed = V;
 
@@ -491,7 +492,7 @@ function stepHeli(
   heightAt: HeightFn,
 ): void {
   const rho = 1.225 * Math.exp(-Math.max(st.pos.y, 0) / 8500);
-  _vAir.set(st.vel.x - windX, st.vel.y, st.vel.z - windZ);
+  _vAir.set(st.vel.x - windX, st.vel.y - windY, st.vel.z - windZ);
   const V = _vAir.length();
   st.airspeed = V;
   st.aoa = 0;
@@ -513,7 +514,7 @@ function stepHeli(
   const vh = Math.hypot(_vAir.x, _vAir.z);             // AIR-relative: hovering into wind earns ETL
   const etl = 1 + 0.13 * clamp(vh / 18, 0, 1);         // translational lift
   const dens = 0.62 + 0.38 * (rho / 1.225);            // density altitude
-  const inflow = 1 - 0.42 * clamp(st.vel.y / 10, -0.25, 1); // climb costs power
+  const inflow = 1 - 0.42 * clamp(_vAir.y / 10, -0.25, 1); // climb costs power
   const fast = clamp((V / spec.vne - 0.85) / 0.3, 0, 1);    // retreating-blade droop
 
   // autorotation: airflow through the disc keeps the rotor driven — free

@@ -68,6 +68,7 @@ export class Screens {
   // callbacks wired by main.ts
   onFly: () => void = () => {};
   onResume: () => void = () => {};
+  onRepeatApproach: () => void = () => {};
   onRestart: () => void = () => {};
   onHangar: () => void = () => {};
   onAircraft: (id: string) => void = () => {};
@@ -109,6 +110,13 @@ export class Screens {
     this.buildPause();
     this.buildCrash();
     this.buildVictory();
+    for (const screen of [this.pauseEl, this.crashEl, this.victoryEl]) {
+      const retry = document.createElement('button');
+      retry.className = 'btn repeat-approach';
+      retry.textContent = 'Repeat approach';
+      retry.addEventListener('click', () => this.onRepeatApproach());
+      screen.querySelector('.restart')!.before(retry);
+    }
     this.buildJobs();
     this.buildHelp();
     this.buildSettings();
@@ -126,6 +134,12 @@ export class Screens {
 
   show(name: ScreenName): void {
     this.current = name;
+    for (const screen of [this.pauseEl, this.crashEl, this.victoryEl]) {
+      const retry = screen.querySelector<HTMLButtonElement>('.repeat-approach')!;
+      retry.style.display = this.save.mode === 'approach' ? '' : 'none';
+    }
+    this.pauseEl.querySelector('.restart')!.textContent = this.save.mode === 'approach' ? 'New approach' : 'Restart Flight';
+    this.crashEl.querySelector('.restart')!.textContent = this.save.mode === 'approach' ? 'New approach' : 'Fly Again';
     this.menuEl.classList.toggle('on', name === 'menu');
     this.pauseEl.classList.toggle('on', name === 'pause');
     this.crashEl.classList.toggle('on', name === 'crash');
@@ -549,7 +563,7 @@ export class Screens {
     this.victoryEl.querySelector('.v-note')!.textContent = made
       ? 'Scored on sink rate (40), centreline (30) and touchdown zone (30).'
       : 'Fly the diamonds down to the threshold — the grade needs wheels on the runway.';
-    this.victoryEl.querySelector('.restart')!.textContent = 'Fly It Again';
+    this.victoryEl.querySelector('.restart')!.textContent = 'New approach';
     this.victoryEl.querySelector('.stats-slot')!.innerHTML = this.debriefHtml(stats, extra);
     this.show('victory');
   }

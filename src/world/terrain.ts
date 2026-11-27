@@ -201,9 +201,9 @@ function buildHouseGeometry(): THREE.BufferGeometry {
   parts.push(walls);
   const roof = new THREE.CylinderGeometry(0.62, 0.62, 1.04, 3);
   roof.rotateZ(Math.PI / 2);
-  roof.rotateX(Math.PI / 2);
-  roof.scale(1, 0.55, 1.18);
-  roof.translate(0, 1.18, 0);
+  roof.rotateX(-Math.PI / 2); // lone vertex up for the ridge, paired vertices on the wall plate
+  roof.scale(1, 0.30 / 0.62, 1.18);
+  roof.translate(0, 1.15, 0); // eaves at 1, ridge at the house collider's 1.45
   paintGeometry(roof, 0.55, 0.35, 0.3);
   parts.push(roof);
   return mergeGeoms(parts);

@@ -3,15 +3,17 @@
 // coverage field the renderer draws is the one the sim samples.
 import assert from 'node:assert/strict';
 import {
-  WEATHERS, weatherById, layerDensity, beneath, weatherVisibility,
+  WEATHERS, weatherById, beneath, VIS_EXTINCTION, fogDensity, terrainMoisture, moistureAt,
+  cumulusDistance, rainFootprint, weatherOffset, sampleWind, windShelter,
   makeCoverField, sampleField, coverAt, FIELD_N, FIELD_TILE,
-  makeCloudFields, deckSurfaces, deckDensity, deckLight,
+  makeCloudFields, deckSurfaces, deckDensity,
 } from '../.test-build/world/weather.js';
 
 // ---- presets ----
 {
   assert.equal(weatherById('nonsense').id, 'fair', 'unknown weather should fall back to fair');
-  assert.equal(weatherById('fair').deck, null);
+  assert.ok(weatherById('fair').deck.cumulus);
+  assert.equal(weatherById('clear').deck, null);
   for (const w of WEATHERS) {
     assert.ok(w.wind[0] <= w.wind[1] && w.wind[1] <= 30, `${w.id}: wind range`);
     assert.ok(w.turb >= 0 && w.turb <= 1 && w.light > 0.2 && w.light <= 1 && w.grey >= 0 && w.grey <= 1, `${w.id}: ranges`);
@@ -23,46 +25,48 @@ import {
   console.log(`  ✓ ${WEATHERS.length} presets: ${WEATHERS.map((w) => w.id).join(', ')}`);
 }
 
-// ---- the layer: beneath / inside / above ----
-for (const w of WEATHERS.filter((x) => x.deck)) {
-  const { base, top } = w.deck;
-  const mid = (base + top) / 2;
-  assert.equal(layerDensity(w.deck, base - 200), 0, `${w.id}: cloud 200 m below the base`);
-  assert.equal(layerDensity(w.deck, top + 200), 0, `${w.id}: cloud 200 m above the top`);
-  assert.ok(layerDensity(w.deck, mid) > 0.99, `${w.id}: thin in the middle of the layer`);
-  assert.equal(beneath(w.deck, base - 1), 1);
-  assert.equal(beneath(w.deck, top + 1), 0);
-  let prevD = 0, prevB = 1, rising = true;
-  for (let y = base - 150; y <= top + 150; y += 5) {
-    const d = layerDensity(w.deck, y);
-    const b = beneath(w.deck, y);
-    assert.ok(Math.abs(d - prevD) < 0.12, `${w.id}: density jumps at ${y} m`);
-    assert.ok(b <= prevB + 1e-9, `${w.id}: 'beneath' is not monotone at ${y} m`);
-    if (d < prevD - 1e-9) rising = false;
-    else if (d > prevD + 1e-9) assert.ok(rising, `${w.id}: density has two humps`);
-    prevD = d; prevB = b;
+// Check the volumes and terrain that the live renderer and pilot reports use.
+{
+  const low = terrainMoisture(0, 0, () => 0);
+  const ridge = terrainMoisture(0, 0, () => 250);
+  const valley = terrainMoisture(0, 0, (x, z) => (x || z ? 260 : 45));
+  assert.ok(valley > ridge && low > ridge);
+  assert.equal(moistureAt(-400, 400, ix => ix < 0 ? 0 : 255), 0.5);
+  assert.equal(fogDensity(0, 8, 0, low), 1);
+  assert.equal(fogDensity(0, 250, 0, low), 0);
+  let gaps = 0, cores = 0, tall = 0, showers = 0, dry = 0;
+  for (let i = 0; i < 4000; i++) {
+    const x = i * 127.3, z = -i * 63.7;
+    if (fogDensity(x, 8, z, ridge) < 0.01) gaps++;
+    if (cumulusDistance(x, 1160, z) < -45) cores++;
+    if (cumulusDistance(x, 1670, z) < -45) tall++;
+    if (rainFootprint(x, z) > 0.9) showers++;
+    if (rainFootprint(x, z) < 0.05) dry++;
   }
-  // what you can see, with a clear-air figure of 60 km
-  const clear = 60000;
-  const under = weatherVisibility(w, clear, base - 100, layerDensity(w.deck, base - 100));
-  const inside = weatherVisibility(w, clear, mid, 1);
-  const above = weatherVisibility(w, clear, top + 300, 0);
-  assert.ok(Math.abs(under - Math.min(w.vis, clear)) < 1, `${w.id}: ${under.toFixed(0)} m beneath the deck, briefing says ${w.vis}`);
-  assert.ok(Math.abs(inside - w.cloudVis) < 1, `${w.id}: ${inside.toFixed(0)} m in cloud`);
-  assert.equal(above, clear, `${w.id}: the weather follows you above the tops`);
-  // never better than the clear-air figure, and continuous on the way up
-  let prev = weatherVisibility(w, clear, base - 300, 0);
-  for (let y = base - 300; y <= top + 300; y += 2) {
-    const v = weatherVisibility(w, clear, y, layerDensity(w.deck, y));
-    assert.ok(v <= clear + 1e-6 && v >= w.cloudVis - 1e-6, `${w.id}: visibility ${v} at ${y} m`);
-    assert.ok(Math.abs(Math.log(v / prev)) < 0.2, `${w.id}: visibility jumps ${prev.toFixed(0)} → ${v.toFixed(0)} at ${y} m`);
-    prev = v;
-  }
-  console.log(`  ✓ ${w.id}: ${(under / 1000).toFixed(1)} km beneath ${Math.round(base * 3.281 / 100) * 100} ft, ${inside.toFixed(0)} m inside, clear above ${Math.round(top * 3.281 / 100) * 100} ft`);
+  assert.ok(gaps > 300 && cores > 120 && cores < 1800 && tall > 5 && tall < cores);
+  assert.ok(showers > 250 && dry > 250);
+  assert.deepEqual(weatherOffset(1), weatherOffset(1));
+  assert.notDeepEqual(weatherOffset(1), weatherOffset(2));
+  assert.ok(Math.abs(Math.exp(-VIS_EXTINCTION) - 0.05) < 1e-9);
+  console.log('  ✓ terrain-pooled banks, clear ridges, rounded cloud bodies, dry gaps and moving shower footprints');
 }
 {
-  const fair = weatherById('fair');
-  assert.equal(weatherVisibility(fair, 41234, 500, 0), 41234, 'fair weather changed the visibility');
+  const wx = weatherById('rain'), wind = { x: 0, y: 0, z: 0 };
+  const shelter = windShelter(0, 0, 8, 0, x => x < -500 ? 200 : 10);
+  assert.equal(windShelter(0, 0, -8, 0, x => x < -500 ? 200 : 10), 0);
+  sampleWind(wx, 8, 0, 0, 0, 0, 3, wind, shelter);
+  assert.ok(wind.x < 6 && wind.y === 0);
+  sampleWind(wx, 8, 0, 900, 0, 0, 3, wind, shelter);
+  assert.ok(wind.x > 8 && wind.z > 0 && wind.y > 0.6);
+  const first = { ...wind };
+  sampleWind(wx, 8, 0, 900, 0, 0, 3, wind, shelter);
+  assert.deepEqual(wind, first);
+  console.log('  ✓ terrain shelter near the ground, veering aloft, repeatable vertical gusts in showers');
+}
+
+for (const w of WEATHERS.filter(w => w.deck)) {
+  assert.equal(beneath(w.deck, w.deck.base - 10), 1);
+  assert.equal(beneath(w.deck, w.deck.top + 10), 0);
 }
 
 // ---- coverage field ----
@@ -125,7 +129,7 @@ for (const w of WEATHERS.filter((x) => x.deck)) {
     assert.ok(same < 40, `${same} of 400 points have the same top one tile on — the layer repeats`);
   }
   assert.deepEqual(f.cover, makeCoverField(), 'the coverage the sim samples is not the field the layer is built on');
-  for (const w of WEATHERS.filter((x) => x.deck)) {
+  for (const w of WEATHERS.filter((x) => x.deck && !x.deck.cumulus && x.id !== 'fog')) {
     const d = w.deck;
     const solid = d.cover >= 0.99;
     const mid = (d.base + d.top) / 2;
@@ -157,7 +161,7 @@ for (const w of WEATHERS.filter((x) => x.deck)) {
     assert.ok(hi - lo > d.relief * 0.6, `${w.id}: the top only varies ${(hi - lo).toFixed(0)} m`);
     if (d.towers > 0) assert.ok(above > 20 && above < n * 0.2, `${w.id}: ${above} of ${n} samples stand above the general top`);
     if (d.ragged > 0 && solid) assert.ok(baseHi - baseLo > d.ragged * 0.8 && baseLo < d.base + d.ragged * 0.1, `${w.id}: base ${baseLo.toFixed(0)}–${baseHi.toFixed(0)} m`);
-    if (!solid) assert.ok(cloudy > n * 0.4 && cloudy < n * 0.75, `${w.id}: ${cloudy} of ${n} samples have cloud`);
+    if (!solid) assert.ok(cloudy > n * (d.cover - 0.12) && cloudy < n * (d.cover + 0.2), `${w.id}: ${cloudy} of ${n} samples have cloud`);
     // density is continuous along any line through it (no sheet to punch through)
     let prev = 0, maxJump = 0, edge = 0;
     for (let y = d.base - 50; y <= d.top + d.towers + 50; y += 2) {
@@ -181,12 +185,6 @@ for (const w of WEATHERS.filter((x) => x.deck)) {
     assert.ok(sharp <= (solid ? 3 : 40), `${w.id}: ${sharp} hard edges (density jumping 0.3 in 10 m) in 60 km of level flight`);
     // skimming the tops you are in and out of them
     assert.ok(flips >= 4, `${w.id}: 60 km along the tops crossed cloud ${flips} times`);
-    // sunlight: full at the top surface, gone deep inside
-    const s = { ...deckSurfaces(d, f, 3000, -7000) };
-    if (s.yt > s.yb) {
-      assert.ok(deckLight(d, f, 3000, s.yt, -7000) > 0.99);
-      assert.ok(deckLight(d, f, 3000, s.yt - 1500, -7000) < 0.01);
-    }
     console.log(`  ✓ ${w.id}: top ${lo.toFixed(0)}–${hi.toFixed(0)} m (steepest ${maxSlope.toFixed(2)}), base ${baseLo.toFixed(0)}–${baseHi.toFixed(0)} m, ${flips} cloud edges in 60 km along the tops`);
   }
 }

@@ -97,78 +97,26 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
   the far shell's own limit (tests/22). Above ~1,200 m `visibility()` adds
   height × 17; caps are 74 / 142 / 200 km (`SHELL_PRESETS.fogCap`, bounded
   by the horizon shell's radius, whose vertex count must stay ≤ 65,535).
-- WEATHER (`src/world/weather.ts` pure + `clouds.ts`, tests/24): a preset
-  is a cloud DECK (base, top, coverage), a visibility beneath it, rain, a
-  wind range and turbulence; fixed at construction like the time of day
-  (`?wx=clear|fair|broken|overcast|rain|fog`, changing it reloads). The
-  deck is a real layer and everything keys off where the EYE is:
-  `beneath()` (1 under the base … 0 above the top) picks whose light, sky
-  palette and visibility apply (`sky.setAir`), `densityAt()` closes the
-  view to `cloudVis` inside cloud. Rules:
-  · main keeps the CLEAR-air visibility damped (`hazeFar`) and applies the
-    weather on top of it undamped — entering cloud must not take seconds.
-  · `sky.setAir` moves the fog colour every frame; the three places that
-    hold a copy must follow or the HAZE rules break: `scene.fog.color`
-    (THREE.Fog copies the Color it is given), `water.setFogColor`, and the
-    deck's own uniform (it shares `sky.fogColor` by reference).
-  · The layer is a VOLUME, not two sheets (the first version was two
-    analytic planes; the playtester: "a sheet of paper … very flat once
-    you're above them"). `weather.deckSurfaces` gives top and base at any
-    point — relief, embedded towers ABOVE `top`, a ragged base that never
-    comes below `base` (ILS minima), lens bodies in a broken layer — and
-    cloud thickens over `soft` metres inside them. clouds.ts marches the
-    SAME formula from the SAME four byte fields (one RGBA texture) per
-    pixel on a full-screen triangle; `deckDensity` is what the sim flies
-    through. Change the shape in BOTH places or what you see stops being
-    what you fly into (tests/24 pins the TS side only).
-  · The march, and the fault each part answers (second playtest: "a tad
-    pixelated … squaring shapes/lines", "a bit of flicker in/on/amongst
-    them", "morph/grow/scale up when flying above them", "repeat similar
-    patterns"):
-    – SQUARES: the fields were 256² value noise in 8 bits — lattice-blocky,
-      a crease at every texel edge, a 1 m terrace per byte, all shown up by
-      the lighting. Now gradient noise on two half-offset lattices, 512²,
-      half-float texture with hand-built mips; the lighting slope is taken
-      across ≥ 1.5 texels.
-    – FLICKER: (1) no per-pixel jitter at all (static grain under a moving
-      picture sparkles); (2) every lookup is filtered for the pixel's
-      footprint ALONG the ray (`foot1`: ×20 at the horizon) — sampled at
-      its width the far tops shimmered in horizontal dashes; (3) the step
-      floor is half that footprint, not a share of the range (6% of the
-      range skipped whole crests on alternate frames); (4) entry solved by
-      false position (bisection left terraces → contour lines); (5) a ray
-      still skimming as the budget runs out strides on, and what is left
-      of it is painted as sunlit cloud about there.
-    – GROWING: relief keeps its full height to `uFlat`/2 (≥ 20 km) and
-      relaxes onto the mean surfaces beyond; never bring that inside the
-      range where relief is more than a few pixels high. Small lumps come
-      in through the footprint filter, at pixel scale.
-    – REPEATS: no lookup is on the plain 26 km tile grid — a slow warp
-      (sines of incommensurate wavelength), the detail lookup rotated, and
-      the regional character (`regionAt`: relief, towers) a quasi-periodic
-      function, not a tile. tests/24 pins "one tile on is different".
-    – BLOTCHES: brightness is set where the ray ENTERS (lit top / shaded
-      base), not by penetration depth (near cloud is thin to the eye); and
-      main hands `sky.setAir` a `veil` = share of the visibility the cloud
-      has taken, so haze inside a sunlit wisp is cloud-white, not horizon.
-    Extinction = the sim's in-cloud visibility near the eye (or the
-    chase-view aircraft vanishes behind a wall), tightening with range. It
-    writes depth (analytic, both depth-buffer paths). Step budget 44 on
-    touch/low, 64 otherwise.
-  · PROVING A MARCH CHANGE: sub-pixel camera sweeps do NOT show its faults
-    (both builds scored ~50 flicker pixels). Compare against brute force
-    instead: paused frame, screenshot, then on the deck material set
-    `defines.STEPS = 700; uniforms.uSlope.value = 4; needsUpdate = true`,
-    screenshot, diff. Pixels that differ are the ones that flicker in
-    motion. Now ~0.05% of pixels from above and ~0.15% skimming the tops
-    on desktop (skimming was 1.8%), ~0.8% skimming on the phone budget.
-  · Per-weather character lives in the preset's deck (relief / towers /
-    ragged / soft / lumpy): rain is smooth swells with towers (WMO:
-    "diffuse and fairly smooth … cumulus may rise above its upper
-    surface", scud beneath), overcast is lumpier, fog nearly flat.
-  · Rain streaks are world-space drops wrapped into a camera-following box;
-    the wrap offset is computed on the CPU in doubles (a float `mod` of a
-    100 km coordinate has no precision left).
+- A bounded screen-space pass traces the weather once for each sampled view
+  ray. Scene materials composite it at the distance to the visible surface.
+  Keep the solid core of Rain and Overcast opaque when a ray traverses it.
+  `CloudDeckView.watch` binds streamed materials on insertion and chains their
+  existing shader hooks. The two custom background shaders supply explicit
+  rays (sky direction or analytic sea intersection). Clear-air radial haze
+  still hides the edge of streamed terrain.
+- Fog samples drifting banks and a world-aligned, byte-interpolated terrain
+  moisture lattice. Fair-weather cumulus uses deterministic clusters of
+  ellipsoids. Broken, Overcast and Rain use the shared warped cloud fields.
+  Keep CPU density and precipitation queries aligned with the corresponding
+  GLSL. Airport reports integrate horizontal range from the runway.
+- The surface wind sets windsocks and runway choice. The flight model
+  subtracts the sampled three-component local wind. A flight seed restores
+  the weather offset, wind draw, runway end and approach displacement.
+- `node tests/weather-render.mjs` exercises the WebGL shaders and seeded
+  approach on desktop and the touch/low path. Run Vite on 127.0.0.1:4175
+  and set `CHROME_PATH` to a local Chromium executable. Images go into
+  `.test-build/weather/`. Add `--native-gpu --desktop` for a 1080p flight
+  benchmark and timed redraws from above and below each deck. `--uhd` uses 4K.
 - ENGINE FAILURES (X; tests/23): `inp.enginesOut` kills engines one at a
   time (No.1 = left first). `spec.engines` / `spec.asymYaw` describe twins;
   a dead engine windmills (extra drag), one of two swings the nose toward

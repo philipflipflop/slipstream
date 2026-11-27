@@ -19,6 +19,7 @@ export class FlightCamera {
   private initialized = false;
   private orbitAngle = 0;
   private shake = 0;
+  private shakeTime = 0;
 
   // user look-around state
   private userYaw = 0;
@@ -53,6 +54,15 @@ export class FlightCamera {
     return this.mode;
   }
 
+  resetForFlight(mode: CameraMode): void {
+    this.set(mode);
+    this.zoom = 1;
+    this.shakeTime = this.shake = this.orbitAngle = 0;
+    this.dragging = false;
+    this.camera.fov = mode === 'cockpit' ? 68 : 62;
+    this.camera.updateProjectionMatrix();
+  }
+
   set(mode: CameraMode): void {
     this.mode = mode;
     this.initialized = false;
@@ -83,6 +93,7 @@ export class FlightCamera {
   update(ac: Aircraft, dt: number, heightAt: (x: number, z: number) => number): void {
     const st = ac.state;
     const spec = ac.spec;
+    this.shakeTime += dt;
     this.shake = Math.max(0, this.shake - dt * 2.4);
 
     // free-look recentres once the pointer is released
@@ -103,8 +114,8 @@ export class FlightCamera {
 
       // light airframe buzz; gentle buffet in the stall
       const buzz = 0.0012 + (st.stalled ? 0.004 : 0);
-      this.camera.position.y += (Math.random() - 0.5) * buzz * st.airspeed * 0.05;
-      this.camera.position.x += (Math.random() - 0.5) * buzz * st.airspeed * 0.05;
+      this.camera.position.y += (0.5 * Math.sin(this.shakeTime * 95)) * buzz * st.airspeed * 0.05;
+      this.camera.position.x += (0.5 * Math.sin(this.shakeTime * 121)) * buzz * st.airspeed * 0.05;
       this.camera.fov = damp(this.camera.fov, 68, 4, dt);
       this.camera.updateProjectionMatrix();
       return;
@@ -160,9 +171,9 @@ export class FlightCamera {
 
     this.camera.position.copy(this.posSmooth);
     if (this.shake > 0.01) {
-      this.camera.position.x += (Math.random() - 0.5) * this.shake;
-      this.camera.position.y += (Math.random() - 0.5) * this.shake;
-      this.camera.position.z += (Math.random() - 0.5) * this.shake;
+      this.camera.position.x += (0.5 * Math.sin(this.shakeTime * 75)) * this.shake;
+      this.camera.position.y += (0.5 * Math.sin(this.shakeTime * 104)) * this.shake;
+      this.camera.position.z += (0.5 * Math.sin(this.shakeTime * 88)) * this.shake;
     }
     this.camera.up.copy(this._up);
     this.camera.lookAt(this.lookSmooth);

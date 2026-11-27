@@ -80,7 +80,7 @@ export class Tower {
    * Returns the call to show this step, or null.
    */
   update(
-    dt: number, own: RadioOwn, app: IlsApproach | null, busy: boolean, wind: string,
+    dt: number, own: RadioOwn, app: IlsApproach | null, busy: boolean, wind: string | ((field: IlsApproach) => string),
     traffic: readonly RadioTraffic[], nTraffic = traffic.length,
   ): string | null {
     this.time += dt;
@@ -110,11 +110,11 @@ export class Tower {
           this.state = busy ? 'continue' : 'cleared';
           out = busy
             ? `${who} — RUNWAY ${app.ident}, CONTINUE APPROACH, TRAFFIC ON THE RUNWAY`
-            : `${who} — RUNWAY ${app.ident} CLEARED TO LAND · ${wind}`;
+            : `${who} — RUNWAY ${app.ident} CLEARED TO LAND · ${typeof wind === 'string' ? wind : wind(app)}`;
         } else if (this.state === 'continue') {
           if (!busy) {
             this.state = 'cleared';
-            out = `${who} — RUNWAY ${app.ident} CLEARED TO LAND · ${wind}`;
+            out = `${who} — RUNWAY ${app.ident} CLEARED TO LAND · ${typeof wind === 'string' ? wind : wind(app)}`;
           } else if (toGo < 1500) {
             this.state = 'goaround';
             out = `${who} — GO AROUND, RUNWAY OCCUPIED`;

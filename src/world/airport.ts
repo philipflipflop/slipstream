@@ -45,6 +45,7 @@ interface BuiltField {
    *  the apron over a few seconds (like terrain geomorphs) instead of a
    *  whole airport materializing in one frame at the 20 km build radius */
   grow: number;
+  surfaceKt?: number;
   sockPivot: THREE.Group;
   beacon: THREE.Mesh | null;
   /** PAPI boxes in rows of four (closest to the runway first), both
@@ -77,11 +78,14 @@ export class Airport {
   private queryScratch: AirfieldDef[] = [];
   private windPointYaw = Math.PI; // world yaw the sock POINTS (downwind)
   private windKt = 0;
+  private speedAt: ((x: number, z: number) => number) | undefined;
 
   constructor(private scene: THREE.Scene, private gen: WorldGen, private nightOps = false) {}
 
   /** Wind for the windsocks: aviation convention, heading the wind is FROM. */
-  setWind(fromHeading: number, kt: number): void {
+  setWind(fromHeading: number, kt: number, speedAt?: (x: number, z: number) => number): void {
+    this.speedAt = speedAt;
+    for (const f of this.built.values()) f.surfaceKt = undefined;
     this.windPointYaw = fromHeading + Math.PI;
     this.windKt = kt;
   }
@@ -246,9 +250,10 @@ export class Airport {
       }
 
       // windsock: points downwind, droops when the wind is light, flutters
+      const kt = f.surfaceKt ??= this.speedAt?.(f.def.x, f.def.z) ?? this.windKt;
       const localYaw = Math.PI / 2 - this.windPointYaw + f.def.heading;
-      const flutter = Math.sin(time * (1.6 + this.windKt * 0.12)) * (0.03 + 1.2 / (4 + this.windKt * 2));
-      const droop = clamp(1 - this.windKt / 14, 0.06, 0.9) * 0.85;
+      const flutter = Math.sin(time * (1.6 + kt * 0.12)) * (0.03 + 1.2 / (4 + kt * 2));
+      const droop = clamp(1 - kt / 14, 0.06, 0.9) * 0.85;
       f.sockPivot.rotation.set(0, localYaw + flutter, -droop, 'YZX');
 
       if (f.beacon) {
@@ -367,7 +372,7 @@ export class Airport {
       // PAPI at BOTH thresholds, on the approaching pilot's left
       for (const end of [1, -1]) {
         for (let i = 0; i < 4; i++) {
-          const box = new THREE.Mesh(papiGeo, new THREE.MeshBasicMaterial({ color: 0xfff4e0, fog: false }));
+          const box = new THREE.Mesh(papiGeo, new THREE.MeshBasicMaterial({ color: 0xfff4e0, fog: false, userData: { weatherLamp: true } }));
           box.position.set(
             ap.x + rw.off - end * (ap.width / 2 + 16 + i * 9),
             E + 0.8,
@@ -403,7 +408,7 @@ export class Airport {
       const local = Float32Array.from(st.pts);
       const n = local.length / 3;
       const mesh = new THREE.InstancedMesh(
-        lightGeo, new THREE.MeshBasicMaterial({ color: st.color, fog: false }), n,
+        lightGeo, new THREE.MeshBasicMaterial({ color: st.color, fog: false, userData: { weatherLamp: true } }), n,
       );
       for (let i = 0; i < n; i++) {
         _m.makeTranslation(local[i * 3], local[i * 3 + 1], local[i * 3 + 2]);
@@ -453,7 +458,7 @@ export class Airport {
       }
       const mk = (color: number, opacity: number): THREE.Sprite => {
         const sp = new THREE.Sprite(new THREE.SpriteMaterial({
-          color, transparent: true, opacity, fog: false,
+          color, transparent: true, opacity, fog: false, userData: { weatherLamp: true },
           blending: THREE.AdditiveBlending, depthWrite: false,
         }));
         sp.position.set(bx, by, bz);

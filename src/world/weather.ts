@@ -1,3 +1,5 @@
+import { clamp, smoothstep, makeRng } from '../core/math';
+
 /**
  * Weather presets and the cloud-layer maths. Pure — no three.js/DOM — so the
  * rules (what you can see from where) run in the Node test harness.
@@ -13,6 +15,7 @@
 export type WeatherId = 'clear' | 'fair' | 'broken' | 'overcast' | 'rain' | 'fog';
 
 export interface CloudDeck {
+  cumulus?: boolean;
   /** m above sea level */
   base: number;
   top: number;
@@ -39,8 +42,6 @@ export interface WeatherPreset {
   vis: number;
   /** visibility inside cloud, m */
   cloudVis: number;
-  /** share of the fair-weather cumulus puffs kept */
-  puffs: number;
   rain: number;
   /** surface wind range, kt */
   wind: [number, number];
@@ -54,71 +55,42 @@ export interface WeatherPreset {
 export const WEATHERS: WeatherPreset[] = [
   {
     id: 'clear', name: 'Clear', desc: 'Not a cloud; light airs',
-    deck: null, vis: Infinity, cloudVis: 300, puffs: 0.2, rain: 0, wind: [0, 7], turb: 0.3, light: 1, grey: 0,
+    deck: null, vis: Infinity, cloudVis: 300, rain: 0, wind: [0, 7], turb: 0.3, light: 1, grey: 0,
   },
   {
     id: 'fair', name: 'Fair', desc: 'Scattered cumulus, a breeze',
-    deck: null, vis: Infinity, cloudVis: 300, puffs: 1, rain: 0, wind: [3, 15], turb: 0.45, light: 1, grey: 0,
+    deck: { base: 960, top: 1480, cover: 0.28, relief: 275, towers: 480, ragged: 35, soft: 75, lumpy: 0.56, cumulus: true },
+    vis: Infinity, cloudVis: 300, rain: 0, wind: [3, 15], turb: 0.45, light: 1, grey: 0,
   },
   {
     id: 'broken', name: 'Broken', desc: 'A broken layer at 4,300 ft — fly over, under or through',
     deck: { base: 1300, top: 1750, cover: 0.55, relief: 170, towers: 230, ragged: 60, soft: 45, lumpy: 0.3 },
-    vis: 32000, cloudVis: 260, puffs: 1, rain: 0, wind: [5, 18], turb: 0.55, light: 0.8, grey: 0.3,
+    vis: 32000, cloudVis: 260, rain: 0, wind: [5, 18], turb: 0.55, light: 0.8, grey: 0.3,
   },
   {
     id: 'overcast', name: 'Overcast', desc: 'Solid deck from 2,100 ft; sunshine on top at 5,000',
-    deck: { base: 650, top: 1500, cover: 1, relief: 240, towers: 170, ragged: 70, soft: 60, lumpy: 0.26 },
-    vis: 12000, cloudVis: 240, puffs: 0.3, rain: 0, wind: [5, 16], turb: 0.5, light: 0.42, grey: 0.85,
+    deck: { base: 650, top: 1500, cover: 1, relief: 220, towers: 95, ragged: 70, soft: 75, lumpy: 0.16 },
+    vis: 12000, cloudVis: 240, rain: 0, wind: [5, 16], turb: 0.5, light: 0.42, grey: 0.85,
   },
   {
-    id: 'rain', name: 'Rain', desc: 'Cloudbase 1,000 ft, 4 km in rain, gusty — instrument weather',
-    deck: { base: 320, top: 2300, cover: 1, relief: 280, towers: 520, ragged: 110, soft: 110, lumpy: 0.13 },
-    vis: 4500, cloudVis: 220, puffs: 0.25, rain: 1, wind: [10, 24], turb: 0.8, light: 0.3, grey: 1,
+    id: 'rain', name: 'Rain', desc: 'A low ceiling with moving showers, gusts and 4.5 km visibility in heavy rain',
+    deck: { base: 380, top: 2300, cover: 1, relief: 280, towers: 520, ragged: 310, soft: 110, lumpy: 0.13 },
+    vis: 4500, cloudVis: 220, rain: 1, wind: [10, 24], turb: 0.8, light: 0.3, grey: 1,
   },
   {
-    id: 'fog', name: 'Fog', desc: 'Fog to 600 ft, 700 m beneath — blue sky above it',
+    id: 'fog', name: 'Fog', desc: 'Valley and coastal banks, about 700 m visibility in dense fog',
     deck: { base: -400, top: 190, cover: 1, relief: 75, towers: 0, ragged: 0, soft: 50, lumpy: 0.2 },
-    vis: 700, cloudVis: 700, puffs: 0.3, rain: 0, wind: [0, 5], turb: 0.15, light: 0.6, grey: 0.9,
+    vis: 700, cloudVis: 700, rain: 0, wind: [0, 5], turb: 0.15, light: 0.6, grey: 0.9,
   },
 ];
 
 export const weatherById = (id: string | null | undefined): WeatherPreset =>
   WEATHERS.find((w) => w.id === id) ?? WEATHERS[1];
 
-const sstep = (e0: number, e1: number, x: number): number => {
-  const t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1);
-  return t * t * (3 - 2 * t);
-};
-
-/** soft edge of the layer, m: cloud does not start at a plane */
-export const DECK_EDGE = 70;
-
-/** 0..1 how deep INSIDE the layer altitude y is (vertical profile only). */
-export function layerDensity(deck: CloudDeck | null, y: number): number {
-  if (!deck) return 0;
-  const edge = Math.min(DECK_EDGE, (deck.top - deck.base) * 0.3);
-  return sstep(deck.base - edge * 0.3, deck.base + edge, y) * (1 - sstep(deck.top - edge, deck.top + edge * 0.3, y));
-}
-
 /** 1 beneath the deck … 0 above it: whose light and visibility apply. */
 export function beneath(deck: CloudDeck | null, y: number): number {
   if (!deck) return 0;
-  return 1 - sstep(deck.base, deck.top, y);
-}
-
-/**
- * How far you can see: `clear` is what the day and the altitude give;
- * beneath the deck the weather's own visibility caps it, and cloud
- * (`density` 0..1 at the eye — layer profile × local coverage) closes it
- * down to `cloudVis`. Density acts on the LOG of the range — halfway into
- * the edge of a cloud you have lost most of the view already.
- */
-export function weatherVisibility(w: WeatherPreset, clear: number, y: number, density: number): number {
-  const under = beneath(w.deck, y);
-  let v = clear;
-  if (w.vis < v) v = v + (w.vis - v) * under;
-  if (density > 0) v = Math.exp(Math.log(v) + (Math.log(Math.min(w.cloudVis, v)) - Math.log(v)) * density);
-  return v;
+  return 1 - smoothstep(deck.base, deck.top, y);
 }
 
 /* ---------------------------------------------------------------- fields ---- */
@@ -248,7 +220,7 @@ export const COVER_EDGE = 0.07;
 export function coverAt(data: Float32Array, x: number, z: number, cover: number): number {
   if (cover >= 0.99) return 1;
   const th = 1 - cover;
-  return sstep(th - COVER_EDGE, th + COVER_EDGE, sampleField(data, x, z));
+  return smoothstep(th - COVER_EDGE, th + COVER_EDGE, sampleField(data, x, z));
 }
 
 /* ---------------------------------------------------------- the shape ---- */
@@ -339,12 +311,12 @@ export function deckSurfaces(deck: CloudDeck, f: CloudFields, x: number, z: numb
   const det = sampleField(f.lump, dx, dz);
   const scud = sampleField(f.cover, dx, dz);
   const h = big + (det - big) * deck.lumpy;
-  const tw = sstep(0.62, 0.97, tow) * sstep(0.35, 0.65, reg) * (0.7 + 0.3 * big);
+  const tw = smoothstep(0.62, 0.97, tow) * smoothstep(0.35, 0.65, reg) * (0.7 + 0.3 * big);
   let yt = deck.top - deck.relief * (0.4 + 0.6 * reg) * (1 - h) + deck.towers * tw;
-  let yb = deck.base + deck.ragged * sstep(0.25, 0.8, scud);
+  let yb = deck.base + deck.ragged * smoothstep(0.25, 0.8, scud);
   if (deck.cover < 0.99) {
     const th = 1 - deck.cover;
-    const cov = sstep(th - COVER_EDGE, th + COVER_EDGE, sampleField(f.cover, wx, wz));
+    const cov = smoothstep(th - COVER_EDGE, th + COVER_EDGE, sampleField(f.cover, wx, wz));
     const mid = 0.5 * (deck.base + deck.top);
     if (cov < 0.002) {
       yt = mid - 1;
@@ -364,13 +336,126 @@ export function deckSurfaces(deck: CloudDeck, f: CloudFields, x: number, z: numb
 export function deckDensity(deck: CloudDeck | null, f: CloudFields, x: number, y: number, z: number): number {
   if (!deck || y > deck.top + deck.towers || y < deck.base) return 0;
   const s = deckSurfaces(deck, f, x, z);
-  return sstep(0, deck.soft, Math.min(s.yt - y, y - s.yb));
+  return smoothstep(0, deck.soft, Math.min(s.yt - y, y - s.yb));
 }
 
-/** 0..1 how much sunlight reaches a point in or under the layer (1 at the top). */
-export function deckLight(deck: CloudDeck | null, f: CloudFields, x: number, y: number, z: number): number {
-  if (!deck) return 1;
-  const s = deckSurfaces(deck, f, x, z);
-  if (s.yt < s.yb) return y > 0.5 * (deck.base + deck.top) ? 1 : 0.6;
-  return Math.exp(-Math.max(s.yt - y, 0) / CLOUD_ABSORB);
+// A cumulus cell contains a cluster of overlapping ellipsoids above a common
+// condensation level. Offsets and radii are fractions of the cell's envelope.
+export const CUMULUS_CELL = 2350;
+export const CUMULUS_LOBES = [
+  [-0.02, 0.28, 0.00, 0.94, 0.42, 0.72],
+  [-0.46, 0.37, 0.06, 0.49, 0.34, 0.50],
+  [0.38, 0.43, -0.03, 0.52, 0.41, 0.51],
+  [-0.16, 0.65, -0.08, 0.46, 0.40, 0.48],
+  [0.15, 0.68, 0.18, 0.35, 0.28, 0.37],
+  [-0.22, 0.40, 0.36, 0.41, 0.33, 0.37],
+] as const;
+
+function cellRandom(ix: number, iz: number, salt: number): number {
+  // Exact integer operations in both JS and GLSL (including negative cells).
+  let n = (Math.imul(ix, 1597334677) ^ Math.imul(iz, 3812015801) ^ salt) >>> 0;
+  n = Math.imul(n ^ (n >>> 16), 2246822519) >>> 0;
+  return (n >>> 8) / 16777216;
+}
+
+export function cumulusDistance(x: number, y: number, z: number): number {
+  const ix = Math.floor(x / CUMULUS_CELL), iz = Math.floor(z / CUMULUS_CELL);
+  const a = cellRandom(ix, iz, 19), b = cellRandom(ix, iz, 71), c = cellRandom(ix, iz, 103);
+  const angle = a * 6.283185;
+  const dx = x - (ix + 0.5) * CUMULUS_CELL - (b - 0.5) * 430;
+  const dz = z - (iz + 0.5) * CUMULUS_CELL - (c - 0.5) * 430;
+  const width = 450 + b * 510, height = 290 + c * c * 640;
+  const py = y - (960 + 100 * a);
+  const px = (dx * Math.cos(angle) - dz * Math.sin(angle)) / width;
+  const pz = (dx * Math.sin(angle) + dz * Math.cos(angle)) / width;
+  let dist = 3000;
+  for (const [cx, cy, cz, rx, ry, rz] of CUMULUS_LOBES) {
+    const d = Math.hypot((px - cx) / rx, (py / height - cy) / ry, (pz - cz) / rz) - 1;
+    dist = Math.min(dist, d * Math.min(rx * width, ry * height, rz * width));
+  }
+  const texture = Math.sin(dx * 0.016 + dz * 0.008) * Math.sin(py * 0.019 - dz * 0.012);
+  const folds = Math.cos(dz * 0.027 + py * 0.014) * Math.sin(dx * 0.022 - py * 0.018);
+  return Math.max(dist + texture * 29 + folds * 12, -py + 9 * texture);
+}
+
+/** Optical depth at the preset visibility leaves 5% of the original contrast. */
+export const VIS_EXTINCTION = -Math.log(0.05);
+export const FOG_CELL = 800;
+
+/** Sampled on a fixed lattice. Sheltered depressions retain moisture and the
+ * coast supplies it. Ridges protrude through the top of the inversion. */
+export function terrainMoisture(x: number, z: number, height: (x: number, z: number) => number): number {
+  const h = height(x, z);
+  const neighbours = (height(x - 1600, z) + height(x + 1600, z) +
+    height(x, z - 1600) + height(x, z + 1600)) * 0.25;
+  return clamp(0.65 * (1 - smoothstep(5, 110, h)) + 0.6 * smoothstep(0, 110, neighbours - h), 0, 1);
+}
+
+/** Interpolate the same byte-quantised lattice that the renderer uploads. */
+export function moistureAt(x: number, z: number, sample: (ix: number, iz: number) => number): number {
+  const gx = x / FOG_CELL, gz = z / FOG_CELL;
+  const ix = Math.floor(gx), iz = Math.floor(gz);
+  const fx = gx - ix, fz = gz - iz;
+  const a = sample(ix, iz) * (1 - fx) + sample(ix + 1, iz) * fx;
+  const b = sample(ix, iz + 1) * (1 - fx) + sample(ix + 1, iz + 1) * fx;
+  return (a + (b - a) * fz) / 255;
+}
+
+/** x,z are coordinates in the drifting air mass, moisture stays with the land.
+ * The same profiles are used by the surface and sky shaders in clouds.ts. */
+export function fogDensity(x: number, y: number, z: number, moisture: number): number {
+  const waves = 0.52 + 0.24 * Math.cos(x * 0.00062 + z * 0.00031)
+    + 0.18 * Math.cos(z * 0.00115 - x * 0.00017) + 0.06 * Math.sin(x * 0.0027 + z * 0.0017);
+  const bank = smoothstep(0.27, 0.76, waves + moisture * 0.24);
+  const top = 40 + 135 * bank + 50 * moisture;
+  return bank * (1 - smoothstep(top - 55, top, y));
+}
+
+const SHOWER_CELL = 5100;
+export const SHOWER_TILE = SHOWER_CELL * 8;
+
+/** Elongated fallstreaks inside separate shower cells. The renderer samples
+ * a filtered tile of this field. Drops, gusts and station reports use it directly. */
+export function rainFootprint(x: number, z: number): number {
+  const ix = Math.floor(x / SHOWER_CELL + 0.5), iz = Math.floor(z / SHOWER_CELL + 0.5);
+  const seed = (ix & 7) + 8 * (iz & 7) + 1;
+  const dx = x - ix * SHOWER_CELL - 360 * Math.sin(seed * 1.39);
+  const dz = z - iz * SHOWER_CELL - 420 * Math.sin(seed * 2.45);
+  const angle = 0.48 + 0.37 * Math.cos(seed * 4.71);
+  const u = dx * Math.cos(angle) + dz * Math.sin(angle);
+  const v = dz * Math.cos(angle) - dx * Math.sin(angle) + 170 * Math.sin(u / 720 + seed);
+  const r = Math.hypot(u / (1920 + 210 * Math.cos(seed)), v / (1250 + 210 * Math.sin(seed)));
+  const fringe = 0.09 * Math.sin(u / 150 + Math.sin(v / 300)) + 0.05 * Math.cos(v / 93 + seed);
+  return 1 - smoothstep(0.68, 1.12, r + fringe * smoothstep(0.32, 0.9, r));
+}
+
+export interface WindSample { x: number; y: number; z: number }
+
+/** Fractional reduction behind a ridge in the incoming surface wind. */
+export function windShelter(x: number, z: number, vx: number, vz: number, height: (x: number, z: number) => number): number {
+  const speed = Math.hypot(vx, vz);
+  if (speed < 0.01) return 0;
+  const dx = vx / speed, dz = vz / speed;
+  const ridge = Math.max(height(x - dx * 650, z - dz * 650), height(x - dx * 1400, z - dz * 1400));
+  return 0.35 * smoothstep(12, 150, ridge - Math.max(0, height(x, z)));
+}
+
+/** A surface observation anchors the profile. Air above the friction layer
+ * accelerates and veers. Vertical gusts peak in and around shower cells. */
+export function sampleWind(wx: WeatherPreset, vx: number, vz: number, agl: number,
+  x: number, z: number, time: number, out: WindSample, shelter = 0,
+  wet = wx.rain * rainFootprint(x, z) * (1 - smoothstep(1900, 2500, agl))): void {
+  const shear = smoothstep(0, 850, agl);
+  const gust = Math.sin(x * 0.003 + z * 0.0017 + time * 0.43) *
+    Math.cos(z * 0.0021 - time * 0.19);
+  const lift = smoothstep(2, 100, agl);
+  const scale = 1 - shelter * (1 - shear) + 0.32 * shear + lift * gust * (0.045 + 0.12 * wet);
+  out.x = vx * scale - vz * shear * 0.12;
+  out.z = vz * scale + vx * shear * 0.12;
+  out.y = lift * (0.18 * wx.turb + 2.1 * wet) * gust;
+}
+
+export function weatherOffset(seed: number): [number, number] {
+  const rng = makeRng(seed);
+  return [(rng() - 0.5) * FIELD_TILE, (rng() - 0.5) * FIELD_TILE];
 }
