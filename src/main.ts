@@ -591,7 +591,7 @@ class Game {
   /* ------------------------------------------------ settings ---- */
 
   private applyQuality(q: Quality): void {
-    this.deck.setQuality(isTouchDevice() || q === 'low');
+    this.deck.setQuality(q);
     this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, q === 'low' ? 1 : 2);
     this.renderer.setPixelRatio(this.maxPixelRatio);
     this.slowSeconds = this.fastSeconds = 0;

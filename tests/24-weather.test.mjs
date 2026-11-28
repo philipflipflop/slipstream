@@ -31,6 +31,9 @@ import {
   const ridge = terrainMoisture(0, 0, () => 250);
   const valley = terrainMoisture(0, 0, (x, z) => (x || z ? 260 : 45));
   assert.ok(valley > ridge && low > ridge);
+  assert.equal(terrainMoisture(0,0,() => -120),low);
+  assert.equal(terrainMoisture(0,0,(x,z) => x || z ? -2 : -150),low,
+    'submerged relief cannot carve holes in a fog bank over open water');
   assert.equal(moistureAt(-400, 400, ix => ix < 0 ? 0 : 255), 0.5);
   assert.equal(fogDensity(0, 8, 0, low), 1);
   assert.equal(fogDensity(0, 250, 0, low), 0);

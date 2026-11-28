@@ -351,6 +351,17 @@ export const CUMULUS_LOBES = [
   [-0.22, 0.40, 0.36, 0.41, 0.33, 0.37],
 ] as const;
 
+/** Signed distance in the cloud's unit frame. The renderer bakes this same
+ * hull and its gradient into a small, shared volume, then scales each cell. */
+export function cumulusHull(x: number, y: number, z: number): number {
+  let distance = Infinity;
+  for (const [cx,cy,cz,rx,ry,rz] of CUMULUS_LOBES) {
+    const r = Math.sqrt(((x-cx)/rx)**2 + ((y-cy)/ry)**2 + ((z-cz)/rz)**2);
+    distance = Math.min(distance,(r-1)*Math.min(rx,ry,rz));
+  }
+  return distance;
+}
+
 function cellRandom(ix: number, iz: number, salt: number): number {
   // Exact integer operations in both JS and GLSL (including negative cells).
   let n = (Math.imul(ix, 1597334677) ^ Math.imul(iz, 3812015801) ^ salt) >>> 0;
@@ -368,11 +379,7 @@ export function cumulusDistance(x: number, y: number, z: number): number {
   const py = y - (960 + 100 * a);
   const px = (dx * Math.cos(angle) - dz * Math.sin(angle)) / width;
   const pz = (dx * Math.sin(angle) + dz * Math.cos(angle)) / width;
-  let dist = 3000;
-  for (const [cx, cy, cz, rx, ry, rz] of CUMULUS_LOBES) {
-    const d = Math.hypot((px - cx) / rx, (py / height - cy) / ry, (pz - cz) / rz) - 1;
-    dist = Math.min(dist, d * Math.min(rx * width, ry * height, rz * width));
-  }
+  const dist = cumulusHull(px,py/height,pz) * Math.min(width,height);
   const texture = Math.sin(dx * 0.016 + dz * 0.008) * Math.sin(py * 0.019 - dz * 0.012);
   const folds = Math.cos(dz * 0.027 + py * 0.014) * Math.sin(dx * 0.022 - py * 0.018);
   return Math.max(dist + texture * 29 + folds * 12, -py + 9 * texture);
@@ -381,13 +388,17 @@ export function cumulusDistance(x: number, y: number, z: number): number {
 /** Optical depth at the preset visibility leaves 5% of the original contrast. */
 export const VIS_EXTINCTION = -Math.log(0.05);
 export const FOG_CELL = 800;
+// Inversion-top undulations in metres, carried with the bank [amplitude,kx,kz,phase].
+export const FOG_WAVES = [[12,0.0028,0.0016,0.4],[6,-0.0068,0.0036,1.5],[4,0.011,0.008,0.2]] as const;
+export const FOG_CEILING = 240;
 
 /** Sampled on a fixed lattice. Sheltered depressions retain moisture and the
  * coast supplies it. Ridges protrude through the top of the inversion. */
 export function terrainMoisture(x: number, z: number, height: (x: number, z: number) => number): number {
-  const h = height(x, z);
-  const neighbours = (height(x - 1600, z) + height(x + 1600, z) +
-    height(x, z - 1600) + height(x, z + 1600)) * 0.25;
+  const surface = (sx: number,sz: number) => Math.max(0,height(sx,sz));
+  const h = surface(x,z);
+  const neighbours = (surface(x-1600,z) + surface(x+1600,z) +
+    surface(x,z-1600) + surface(x,z+1600)) * 0.25;
   return clamp(0.65 * (1 - smoothstep(5, 110, h)) + 0.6 * smoothstep(0, 110, neighbours - h), 0, 1);
 }
 
@@ -407,7 +418,9 @@ export function fogDensity(x: number, y: number, z: number, moisture: number): n
   const waves = 0.52 + 0.24 * Math.cos(x * 0.00062 + z * 0.00031)
     + 0.18 * Math.cos(z * 0.00115 - x * 0.00017) + 0.06 * Math.sin(x * 0.0027 + z * 0.0017);
   const bank = smoothstep(0.27, 0.76, waves + moisture * 0.24);
-  const top = 40 + 135 * bank + 50 * moisture;
+  let ripple = 0;
+  for (const [amp,kx,kz,phase] of FOG_WAVES) ripple += amp*Math.sin(kx*x+kz*z+phase);
+  const top = 40 + (128+ripple)*bank + 50*moisture;
   return bank * (1 - smoothstep(top - 55, top, y));
 }
 

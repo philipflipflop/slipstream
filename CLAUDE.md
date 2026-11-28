@@ -97,8 +97,10 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
   the far shell's own limit (tests/22). Above ~1,200 m `visibility()` adds
   height × 17; caps are 74 / 142 / 200 km (`SHELL_PRESETS.fogCap`, bounded
   by the horizon shell's radius, whose vertex count must stay ≤ 65,535).
-- A bounded screen-space pass traces the weather once for each sampled view
-  ray. Scene materials composite it at the distance to the visible surface.
+- Weather rays use a fixed world-direction grid in `weatherAtlas.ts`. Draw
+  the visible tiles and their filtering border, then composite at each
+  surface distance. Phone and desktop share the selected quality setting.
+  Changing the main drawing resolution must not move the weather grid.
   Keep the solid core of Rain and Overcast opaque when a ray traverses it.
   `CloudDeckView.watch` binds streamed materials on insertion and chains their
   existing shader hooks. The two custom background shaders supply explicit
@@ -117,6 +119,9 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
   and set `CHROME_PATH` to a local Chromium executable. Images go into
   `.test-build/weather/`. Add `--native-gpu --desktop` for a 1080p flight
   benchmark and timed redraws from above and below each deck. `--uhd` uses 4K.
+  `--motion` uses a landscape phone viewport, measures a full flight, registers
+  sky rays across camera shifts and banks, and checks a moving transect.
+  `--quality=low|medium|high` selects the preset for those benchmarks.
 - ENGINE FAILURES (X; tests/23): `inp.enginesOut` kills engines one at a
   time (No.1 = left first). `spec.engines` / `spec.asymYaw` describe twins;
   a dead engine windmills (extra drag), one of two swings the nose toward

@@ -12,7 +12,8 @@ if (!browser) throw Error('Set CHROME_PATH to a Chromium executable.');
 const origin = process.env.SIM_ORIGIN ?? 'http://127.0.0.1:4175';
 const uhd = process.argv.includes('--uhd');
 const desktop = uhd || process.argv.includes('--desktop');
-const nativeGpu = desktop || process.argv.includes('--native-gpu');
+const motion = process.argv.includes('--motion');
+const nativeGpu = desktop || motion || process.argv.includes('--native-gpu');
 const profile = await mkdtemp(path.join(tmpdir(), 'slipstream-weather-'));
 const proc = spawn(browser, ['--headless', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
   '--user-data-dir=' + profile, '--window-size=880,540', ...(nativeGpu ? [] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']),
@@ -67,8 +68,14 @@ try {
     await writeFile('.test-build/weather/' + name + '.png', Buffer.from(img.data, 'base64'));
   };
   if (desktop) await send('Emulation.setDeviceMetricsOverride', { width:uhd ? 3840 : 1920, height:uhd ? 2160 : 1080, deviceScaleFactor:1, mobile:false });
+  if (motion) {
+    await send('Emulation.setDeviceMetricsOverride', { width:874,height:402,deviceScaleFactor:3,mobile:true });
+    await send('Emulation.setTouchEmulationEnabled', {enabled:true,maxTouchPoints:5});
+  }
   let clearReference;
-  for (const args of desktop ? ['clear','fair','rain','overcast','broken','fog'].map(wx => [wx,'medium','cockpit']) : [
+  const quality = process.argv.find(arg=>arg.startsWith('--quality='))?.split('=')[1] ?? 'medium';
+  assert.ok(['low','medium','high'].includes(quality));
+  for (const args of (desktop || motion) ? ['clear','fair','rain','overcast','broken','fog'].map(wx => [wx,quality,'cockpit']) : [
     ['fog', 'medium', 'cockpit'], ['fog', 'low', 'chase'], ['fair', 'medium', 'chase'],
     ['broken', 'low', 'chase'], ['rain', 'medium', 'cockpit'], ['overcast', 'low', 'cockpit'], ['clear', 'low', 'chase'],
   ]) {
@@ -76,7 +83,8 @@ try {
     if (process.env.TEST_WEATHER && wx !== process.env.TEST_WEATHER) continue;
     const timeOfDay = wx === 'fog' ? 'dawn' : 'day';
     active = true;
-    await send('Page.navigate', { url: origin + '/?autofly=1&mode=approach&ac=skylark&tod=' + timeOfDay + '&world=archipelago&seed=1&wind=035,3&wx=' + wx + '&q=' + q + '&cam=' + cam + (q === 'low' ? '&touch=1' : '') });
+    const flight = motion ? '&ff=50&ap=1&alt=' + (wx==='fog' ? 460 : 3600) : '&mode=approach';
+    await send('Page.navigate', { url: origin + '/?autofly=1' + flight + '&ac=skylark&tod=' + timeOfDay + '&world=archipelago&seed=1&wind=035,3&wx=' + wx + '&q=' + q + '&cam=' + cam + (q === 'low' ? '&touch=1' : '') });
     const deadline = Date.now() + 90000;
     let ready;
     while (!ready && Date.now() < deadline) {
@@ -85,6 +93,115 @@ try {
       if (!ready) await delay(200);
     }
     assert.ok(ready, 'Game reached Final Approach in ' + wx);
+    if (motion) {
+      const flightPerf = await evaluate(`(async () => {
+        const r=window.__sim.renderer, tick=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+        for(let i=0;i<60;i++) await tick();
+        const start=await tick();
+        let last=start;
+        const intervals=[];
+        for(let i=0;i<120;i++) {const t=await tick(); intervals.push(t-last); last=t;}
+        intervals.sort((a,b)=>a-b);
+        r.setAnimationLoop(null);
+        return {fps:Math.round(120000/(last-start)), p95:Math.round(intervals[113]), width:r.domElement.width};
+      })()`);
+      const series = await evaluate(`(async () => {
+        const T = await import('/node_modules/.vite/deps/three.js');
+        const g = window.__sim, r = g.renderer, gl = r.getContext(), cam = g.flightCam.camera;
+        r.setPixelRatio(g.save.quality==='low' ? 1 : 2);
+        const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+        const scene = new T.Scene(), sky = g.sky.dome.clone();
+        const sea = new T.Mesh(new T.PlaneGeometry(300000,300000),
+          new T.MeshBasicMaterial({color:0x264354,toneMapped:false}));
+        sea.rotation.x = -Math.PI/2; scene.add(sky,sea); g.deck.watch(scene);
+        const wx = g.wx.id;
+        const poses = wx==='fog' ? [[460,-0.075],[170,-0.03]] :
+          wx==='rain' ? [[3600,-0.17],[430,0.035]] :
+          wx==='fair' ? [[1450,-0.045],[2450,-0.16]] : [[2400,-0.14]];
+        const results = [];
+        for (const [y,pitch] of poses) {
+          cam.position.set(-700,y,2800);
+          cam.lookAt(-180,y+pitch*3000,-200);
+          const poseQ = cam.quaternion.clone();
+          g.sky.setAir(y<700 && wx!=='fog' ? 1 : 0); g.sky.update(cam.position); sky.position.copy(cam.position);
+          g.deck.setTime(0,0,0);
+          const render = () => {g.deck.update(cam,7000,32000); g.deck.prepare(r,cam); r.render(scene,cam);};
+          const read = () => {
+            render(); const a=new Uint8Array(4*w*h); gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,a); return a;
+          };
+          cam.clearViewOffset();
+          const reference=read(), histogram=new Uint32Array(256);
+          // Bank around the optical axis, then register the image back to
+          // the initial film plane. This also crosses cube-face boundaries.
+          const angle=0.28, cs=Math.cos(angle), sn=Math.sin(angle);
+          cam.quaternion.copy(poseQ); cam.rotateZ(angle);
+          const roll=read(), rollErrors=new Uint32Array(256);
+          let nr=0;
+          for(let j=4;j<h-4;j+=3) for(let i=4;i<w-4;i+=3) {
+            const x=i+0.5-w/2, y=j+0.5-h/2;
+            const u=cs*x-sn*y+w/2-0.5, v=sn*x+cs*y+h/2-0.5;
+            if(u<2 || u>w-3 || v<2 || v>h-3) continue;
+            const ix=Math.floor(u), iy=Math.floor(v), tx=u-ix, ty=v-iy, k=4*(iy*w+ix)+1;
+            const a=reference[k]*(1-tx)+reference[k+4]*tx;
+            const b=reference[k+w*4]*(1-tx)+reference[k+w*4+4]*tx;
+            rollErrors[Math.round(Math.abs(roll[4*(j*w+i)+1]-(a*(1-ty)+b*ty)))]++;
+            nr++;
+          }
+          let rollP99=0, cum=rollErrors[0]; while(cum<nr*.99) cum+=rollErrors[++rollP99];
+          cam.quaternion.copy(poseQ);
+          let sum=0,n=0;
+          // Exact pixel registration: shift the projection across the weather sampling
+          // grid. Compare the SAME world rays, including the horizon and sea edges.
+          for (const [dx,dy] of [[1,1],[3,2],[5,-3],[-4,1]]) {
+            cam.setViewOffset(w,h,dx,dy,w,h); const img=read();
+            for(let j=8;j<h-8;j+=2) for(let i=8;i<w-8;i+=2) {
+              const a=(j*w+i)*4,b=((j-dy)*w+i+dx)*4;
+              const err=Math.abs(reference[b+1]-img[a+1]);
+              histogram[err]++; sum+=err;n++;
+            }
+          }
+          cam.clearViewOffset();
+          // Fly along a short transect at fixed attitude. A smooth density field
+          // changes almost linearly over these one-metre steps. Count isolated jumps.
+          let prev=reference, older=null, spike=0, count=0;
+          for(let frame=1;frame<=8;frame++) {
+            cam.position.x=-700+frame; cam.position.y=y+frame*0.12; sky.position.copy(cam.position);
+            const img=read();
+            if(older) for(let i=1;i<img.length;i+=16) {
+              if(Math.abs(img[i]-2*prev[i]+older[i])>=8) spike++;count++;
+            }
+            older=prev;prev=img;
+          }
+          const times=[],px=new Uint8Array(4);
+          for(let i=0;i<16;i++) {
+            cam.quaternion.copy(poseQ);cam.rotateZ(i*0.008);
+            const start=performance.now();render();gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+            if(i>=4) times.push(performance.now()-start);
+          }
+          times.sort((a,b)=>a-b);
+          let p99=0,total=histogram[0]; while(total<n*.99) total+=histogram[++p99];
+          results.push({y,w,h,phaseMean:+(sum/n).toFixed(3),phaseP99:p99,
+            phaseOutliers:histogram.slice(5).reduce((a,b)=>a+b),spikesPerMillion:Math.round(1e6*spike/count),
+            rollP99,medianMs:+times[6].toFixed(1)});
+        }
+        const [alt,slope] = poses[0];
+        cam.position.set(-700,alt,2800);cam.lookAt(-180,alt+slope*3000,-200);
+        g.sky.setAir(alt<700 && wx!=='fog' ? 1 : 0);
+        g.sky.update(cam.position);g.water.update(0,cam.position);
+        if(g.rain) g.rain.lines.visible=false;
+        g.deck.update(cam,7000,32000);g.deck.prepare(r,cam);r.render(g.scene,cam);
+        document.head.insertAdjacentHTML('beforeend','<style>body * {visibility:hidden} canvas.gl {visibility:visible}</style>');
+        sea.geometry.dispose();sea.material.dispose();return results;
+      })()`);
+      console.log('Motion',wx,q,JSON.stringify(series),'full flight',flightPerf);
+      await capture('motion-'+wx+'-'+q);
+      for (const sample of series) {
+        assert.ok(sample.phaseMean<0.12 && sample.phaseP99<=2 && sample.phaseOutliers<1500, 'view shift: '+JSON.stringify(sample));
+        assert.ok(sample.spikesPerMillion<250 && sample.rollP99<=3, 'flight or bank: '+JSON.stringify(sample));
+      }
+      assert.deepEqual(errors,[]);
+      continue;
+    }
     if (desktop) {
       // Let streaming and shader compilation settle with the normal simulation
       // loop running. Sample actual presentation intervals, including missed frames.
@@ -105,6 +222,9 @@ try {
       const redraw = await evaluate(`(() => {
         const g = window.__sim, cam = g.flightCam.camera, r = g.renderer, gl = r.getContext();
         r.setAnimationLoop(null);
+        // Compare completed redraws at the same resolution even when different
+        // flights chose different adaptive scales during presentation timing.
+        r.setPixelRatio(1);
         const pt = g.aircraft.state.pos, sample = new Uint8Array(4), result = {};
         for (const [name, height, pitch] of [['above',3600,-0.48],['below',160,0.07]]) {
           cam.position.set(pt.x,height,pt.z);
@@ -125,9 +245,9 @@ try {
         return result;
       })()`);
       console.log(wx, 'median completed redraw ms', JSON.stringify(redraw));
-      if (wx === 'clear') clearReference = {width:result.width,height:result.height,time:redraw.above};
-      else if (nativeGpu && clearReference?.width === result.width && clearReference.height === result.height)
-        assert.ok(redraw.above < 2*clearReference.time+4, wx + ' cloud view exceeded twice the clear redraw time plus 4 ms');
+      if (wx === 'clear') clearReference = redraw.above;
+      else if (clearReference !== undefined)
+        assert.ok(redraw.above < 2*clearReference+4, wx + ' cloud view exceeded twice the clear redraw time plus 4 ms');
       assert.deepEqual(errors, []);
       continue;
     }

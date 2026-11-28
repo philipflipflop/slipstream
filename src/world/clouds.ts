@@ -1,9 +1,11 @@
 /** Surface-bounded atmospheric transport, cloud fields and local rain streaks. */
 import * as THREE from 'three';
 import { makeRng } from '../core/math';
+import { WeatherAtlas, WEATHER_UV } from './weatherAtlas';
+import type { Quality } from '../save';
 import {
   WeatherPreset, CloudFields, makeCloudFields, deckDensity, deckSurfaces, fogDensity, rainFootprint,
-  moistureAt, terrainMoisture, CUMULUS_CELL, CUMULUS_LOBES, cumulusDistance, FOG_CELL,
+  moistureAt, terrainMoisture, CUMULUS_CELL, cumulusHull, cumulusDistance, FOG_CELL, FOG_WAVES, FOG_CEILING,
   VIS_EXTINCTION, SHOWER_TILE, weatherOffset, FIELD_N, FIELD_TILE, COVER_EDGE,
   DETAIL_SCALE, DETAIL_OFF, DETAIL_COS, DETAIL_SIN, WARP, REGION, MEAN_TOP, MEAN_BASE, CLOUD_ABSORB,
 } from './weather';
@@ -24,7 +26,6 @@ const FIELD_GLSL = /* glsl */ `
   uniform vec3 wxThick;       // thinnest the layer gets, 1 / its range, 1 / ragged
   uniform float wxLumpy;
   uniform float wxFlat;       // range at which the relief has relaxed, m
-  uniform float wxSlope;      // steepest surface the clear-air step allows for
   uniform vec3 wxLit;         // cloud in sunlight
   uniform vec3 wxShade;       // cloud from beneath
   uniform vec3 wxSunDir;
@@ -38,14 +39,23 @@ const FIELD_GLSL = /* glsl */ `
   const float TEXEL = ${f1(FIELD_TILE / FIELD_N)};
   const float EDGE = ${f1(COVER_EDGE)};
   const float INV_ABSORB = ${fe(1 / CLOUD_ABSORB)};
+  // Integral of smoothstep(0,soft,x). Its divided difference is the mean
+  // density across an entire segment, even if both ends lie outside a fringe.
+  float densityPrimitive(float x, float soft) {
+    float u = clamp(x/soft,0.0,1.0);
+    return soft*u*u*u*(1.0-0.5*u) + max(0.0,x-soft);
+  }
+  float meanDensity(float a,float b,float soft) {
+    if (max(a,b)<=0.0) return 0.0;
+    if (min(a,b)>=soft) return 1.0;
+    if (abs(b-a)<0.5) return smoothstep(0.0,soft,0.5*(a+b));
+    return clamp((densityPrimitive(b,soft)-densityPrimitive(a,soft))/(b-a),0.0,1.0);
+  }
   const mat2 DROT = mat2(${f1(DETAIL_COS * DETAIL_SCALE)}, ${f1(DETAIL_SIN * DETAIL_SCALE)}, ${f1(-DETAIL_SIN * DETAIL_SCALE)}, ${f1(DETAIL_COS * DETAIL_SCALE)});
 
   // weather.deckSurfaces, per pixel. fl = how far the geometry has relaxed
   // onto the mean surfaces; ht = the top with its full relief (lighting).
-  // py: the height being tested. One lookup bounds the layer; the detail
-  // lookup is only made when py is close enough for it to matter — in
-  // clear air the bound is returned (yt high, yb low: clearance is safe).
-  void surf(in vec2 xz, in float lod, in float fl, in float py, out float yt, out float yb, out float ht, out float gap) {
+  void surf(in vec2 xz, in float lod, in float fl, out float yt, out float yb, out float ht) {
     vec2 q = xz + wxDrift;
     float reg = clamp(0.5
       + ${f1(REGION[0][0])} * sin(q.x * ${fe(REGION[0][1])} + q.y * ${fe(REGION[0][2])} + ${f1(REGION[0][3])})
@@ -60,7 +70,6 @@ const FIELD_GLSL = /* glsl */ `
     float tw = wxShape.y * smoothstep(0.62, 0.97, a.b) * smoothstep(0.35, 0.65, reg) * (0.7 + 0.3 * a.g);
     float e = 1.0;
     float mid = 0.5 * (wxDeck.x + wxDeck.y);
-    gap = 0.0;
     if (wxDeck.z < 0.99) {
       float th = 1.0 - wxDeck.z;
       float cov = smoothstep(th - EDGE, th + EDGE, a.r);
@@ -68,20 +77,13 @@ const FIELD_GLSL = /* glsl */ `
         yt = mid - 1.0;
         yb = mid + 1.0;
         ht = mid;
-        gap = max(th - EDGE - a.r, 0.0) * 1100.0;
         return;
       }
       e = cov * (2.0 - cov);
     }
-    // bounds: every small lump at its highest, the base at its lowest
-    ht = wxDeck.y - amp * (1.0 - mix(a.g, 1.0, wxLumpy)) + tw;
-    float hb = wxDeck.x;
-    yt = mid + (mix(ht, wxMean.x, fl) - mid) * e;
-    yb = mid - (mid - mix(hb, wxMean.y, fl)) * e;
-    if (py > yt || py < yb) return;
     vec3 b = textureLod(wxField, DROT * uv + vec2(${f1(DETAIL_OFF[0])}, ${f1(DETAIL_OFF[1])}), lod + ${f1(Math.log2(DETAIL_SCALE))}).rgb;
     ht = wxDeck.y - amp * (1.0 - mix(a.g, b.g, wxLumpy)) + tw;
-    hb = wxDeck.x + wxShape.z * smoothstep(0.25, 0.8, b.r);
+    float hb = wxDeck.x + wxShape.z * smoothstep(0.25, 0.8, b.r);
     yt = mid + (mix(ht, wxMean.x, fl) - mid) * e;
     yb = mid - (mid - mix(hb, wxMean.y, fl)) * e;
     ht = mid + (ht - mid) * e;
@@ -101,9 +103,9 @@ const FIELD_GLSL = /* glsl */ `
 const LOW_BINS = [80, 240, 640, 1400, 3000, 6000, 12000, 64000];
 const LOW_GEOMETRY = /* glsl */ `
   vec2 lowSegment(float y, float dy) {
-    float a = (-420.0 - y) / dy;
+    float a = -y / dy;
     #ifdef WX_FOG
-      float b = (225.0 - y) / dy;
+      float b = (${f1(FOG_CEILING)} - y) / dy;
     #else
       float b = (wxDeck.x + wxShape.z - y) / dy;
     #endif
@@ -115,19 +117,28 @@ const LOW_GEOMETRY = /* glsl */ `
 const LOW_TRACE = /* glsl */ `
   uniform sampler2D wxShower;
   uniform vec2 wxFallShear;
-  float showerLight = 0.0;
-  float lowDensity(vec3 p, float range, out float light) {
+  float lowLight = 0.0;
+  float lowDensity(vec3 p, float range, float halfDy, out float light) {
     vec2 q = p.xz + wxDrift;
     light = 0.0;
     #ifdef WX_FOG
       vec2 uv = (p.xz / wxCell - wxGrid.xy + 0.5) / wxGrid.z;
-      float border = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-      float moisture = mix(0.35, textureLod(wxTerrain, uv, 0.0).r, smoothstep(0.0, 0.08, border));
+      // This band ends inside every position of the sliding moisture grid.
+      // Its integer-cell updates cannot change a distant bank in one frame.
+      float moisture = mix(textureLod(wxTerrain,uv,0.0).r,0.35,smoothstep(12000.0,18000.0,range));
       float waves = 0.52 + 0.24 * cos(dot(q, vec2(0.00062, 0.00031)))
         + 0.18 * cos(dot(q, vec2(-0.00017, 0.00115))) + 0.06 * sin(dot(q, vec2(0.0027, 0.0017)));
       float bank = smoothstep(0.27, 0.76, waves + moisture * 0.24);
-      float top = 40.0 + 135.0 * bank + 50.0 * moisture;
-      return wxDeck.w * bank * (1.0 - smoothstep(top - 55.0, top, p.y));
+      float ripple = 0.0, slope = 0.0;
+      ${FOG_WAVES.map(([amp,kx,kz,phase]) => `{
+        vec2 k = vec2(${fe(kx)},${fe(kz)});
+        float angle = dot(q,k)+${f1(phase)};
+        ripple += ${f1(amp)}*sin(angle);
+        slope += ${f1(amp)}*cos(angle)*dot(k,wxSunDir.xz);
+      }`).join('\n')}
+      float top = 40.0 + (128.0+ripple)*bank + 50.0*moisture;
+      light = mix(0.36,clamp(0.62-1.8*slope,0.25,0.88),smoothstep(top-85.0,top-10.0,p.y));
+      return wxDeck.w*bank*meanDensity(top-p.y-halfDy,top-p.y+halfDy,55.0);
     #else
       vec2 uv = (q + wxFallShear * clamp(p.y, 0.0, wxDeck.x + wxShape.z)) / ${f1(SHOWER_TILE)};
       vec2 rain = textureLod(wxShower, uv, 0.0).rg;
@@ -145,16 +156,15 @@ const LOW_TRACE = /* glsl */ `
     for (int i=0; i<8; i++) {
       float end = min(span.x + lowBins[i], span.y);
       if (end > last && tau < 12.0) {
-        int steps = int(clamp(ceil((end-last)/280.0), 1.0, 8.0));
-        float ds = (end-last) / float(steps);
-        for (int j=0; j<8; j++) {
-          if (j>=steps) break;
-          float t = last + (float(j)+0.5)*ds;
+        float binWidth = lowBins[i] - (i>0 ? lowBins[i-1] : 0.0);
+        float spacing = binWidth / clamp(ceil(binWidth/320.0),1.0,48.0);
+        for (int j=0; j<48; j++) {
+          float begin = last + float(j)*spacing;
+          if (begin>=end || tau>12.0) break;
+          float ds = min(spacing,end-begin), t = begin+0.5*ds;
           float light;
-          float extinction = lowDensity(cameraPosition+d*t,t,light)*ds;
-          #ifdef WX_RAIN
-            showerLight += exp(-tau)*(1.0-exp(-extinction))*light;
-          #endif
+          float extinction = lowDensity(cameraPosition+d*t,t,abs(d.y)*ds*0.5,light)*ds;
+          lowLight += exp(-tau)*(1.0-exp(-extinction))*light;
           tau += extinction;
         }
       }
@@ -163,7 +173,7 @@ const LOW_TRACE = /* glsl */ `
       else farDepths[i-4] = value;
       last = end;
     }
-    showerLight /= max(1.0-exp(-tau),0.001);
+    lowLight /= max(1.0-exp(-tau),0.001);
   }
 `;
 
@@ -175,38 +185,41 @@ float wxRandom(ivec2 cell, uint salt) {
   return float(n >> 8u) / 16777216.0;
 }
 
-float wxBlob(vec3 p, vec3 size, vec3 centre, vec3 radius) {
-  vec3 axes = size * radius;
-  return (length((p - centre) / radius) - 1.0) * min(axes.x, min(axes.y, axes.z));
-}
+uniform highp sampler3D wxHull;
+const vec3 hullLo = vec3(-1.4,-0.28,-1.4);
+const vec3 hullSpan = vec3(2.8,1.64,2.8);
+const float cellSize = ${f1(CUMULUS_CELL)};
 
-float wxCumulus(vec3 point, float range, out float edgeStep) {
-  vec2 q = point.xz + wxDrift;
-  const float cellSize = ${f1(CUMULUS_CELL)};
-  ivec2 cell = ivec2(floor(q / cellSize));
-  vec2 local = q - (vec2(cell) + 0.5) * cellSize;
-  edgeStep = cellSize * 0.5 - max(abs(local.x),abs(local.y)) + 70.0;
+struct CumulusCell {
+  vec3 centre;
+  vec3 size;
+  mat2 rotation;
+};
+CumulusCell cumulusCell(ivec2 cell) {
   float a = wxRandom(cell,19u), b = wxRandom(cell,71u), c = wxRandom(cell,103u);
-  vec2 d = local - (vec2(b,c) - 0.5) * 430.0;
-  float angle = a * 6.283185, cs = cos(angle), sn = sin(angle);
-  float width = 450.0 + b * 510.0, height = 290.0 + c * c * 640.0;
-  float py = point.y - (960.0 + 100.0 * a);
-  vec3 size = vec3(width, height, width);
-  vec3 p = vec3(cs*d.x-sn*d.y, py, sn*d.x+cs*d.y) / size;
-  // The broad base and crown survive at range. Crossfade the smaller
-  // billows as their screen footprint shrinks.
-  float coarse = min(wxBlob(p, size, vec3(0.,0.28,0.), vec3(0.94,0.42,0.72)),
-                     wxBlob(p, size, vec3(-0.08,0.60,0.), vec3(0.55,0.42,0.5)));
-  if (range >= 15000.0) return max(coarse, -py);
-  float dist = 3000.0;
-  ${CUMULUS_LOBES.map(lobe => 'dist = min(dist, wxBlob(p, size, vec3(' +
-    lobe.slice(0, 3).map(f1).join(',') + '), vec3(' + lobe.slice(3).map(f1).join(',') + ')));').join('\n  ')}
-  float detail = sin(d.x * 0.016 + d.y * 0.008) * sin(py * 0.019 - d.y * 0.012);
-  float folds = cos(d.y * 0.027 + py * 0.014) * sin(d.x * 0.022 - py * 0.018);
-  float fine = max(dist + detail * 29.0 + folds * 12.0, -py + 9.0 * detail);
-  return mix(fine, max(coarse, -py), smoothstep(8000.0, 15000.0, range));
+  vec2 centre = (vec2(cell)+0.5)*cellSize + (vec2(b,c)-0.5)*430.0 - wxDrift;
+  float angle = a*6.283185, cs = cos(angle), sn = sin(angle);
+  float width = 450.0+b*510.0;
+  return CumulusCell(vec3(centre.x,960.0+100.0*a,centre.y),
+    vec3(width,290.0+c*c*640.0,width),mat2(cs,sn,-sn,cs));
 }
-
+vec3 rotateCell(CumulusCell cell, vec3 v) {
+  vec2 rotated = cell.rotation*v.xz;
+  return vec3(rotated.x,v.y,rotated.y);
+}
+float cumulusSample(CumulusCell cell, vec3 local, float footprint, out vec3 normal) {
+  vec3 uv = (local-hullLo)/hullSpan;
+  vec4 hull = textureLod(wxHull,uv,0.0);
+  float base = local.y*cell.size.y;
+  vec2 horizontal = transpose(cell.rotation)*(local.xz*cell.size.xz);
+  float detail = sin(horizontal.x*0.016+horizontal.y*0.008)*sin(base*0.019-horizontal.y*0.012);
+  float folds = cos(horizontal.y*0.027+base*0.014)*sin(horizontal.x*0.022-base*0.018);
+  float fine = 1.0-smoothstep(15.0,95.0,footprint);
+  float sd = (hull.r-0.5)*1.4*min(cell.size.x,cell.size.y) + fine*(29.0*detail+12.0*folds);
+  float bottom = -base + 9.0*detail*fine;
+  normal = sd>bottom ? normalize((hull.gba*2.0-1.0)/cell.size) : vec3(0,-1,0);
+  return max(sd,bottom);
+}
 #endif
 `;
 
@@ -218,35 +231,68 @@ const CLOUD_TRACE = /* glsl */ `
   float meanDepth = 300000.0;
 #ifdef WX_CUMULUS
 void traceFair(vec3 d, float limit) {
-  float edge, moment = 0.0;
-  float a = (910.0 - cameraPosition.y) / d.y, b = (2090.0 - cameraPosition.y) / d.y;
-  float t = max(0.0, min(a,b)), end = min(limit, max(a,b));
-  vec3 scatter = vec3(0.0);
-  float T = 1.0;
-  for (int i=0; i<64; i++) {
-    if (i >= wxBudget || t >= end || T < 0.003) break;
-    vec3 p = cameraPosition + t * d;
-    float sd = wxCumulus(p, t, edge);
-    float ds = min(end - t, min(edge, clamp(abs(sd) * 0.82, 25.0 + t * 0.0014, 1200.0)));
-    if (sd - ds > 62.0) { t += ds; continue; }
-    // Midpoint quadrature across a soft, roughly 80 m cloud fringe.
-    vec3 mid = p + d * (0.5 * ds);
-    float inner = wxCumulus(mid, t, edge);
-    float rho = 1.0 - smoothstep(-45.0, 32.0, inner);
-    if (rho > 0.001) {
-      float towardSun = wxCumulus(mid + wxSunDir * 90.0, t, edge);
-      float direct = clamp(0.35 + (towardSun - inner) / 95.0, 0.0, 1.0);
-      float upper = smoothstep(980.0, 1540.0, mid.y);
-      float rim = pow(max(dot(d, wxSunDir), 0.0), 7.0) * (1.0 - rho);
-      vec3 light = mix(wxShade * 0.90, wxLit, clamp(0.14 + 0.55*direct + 0.22*upper + 0.22*rim, 0.0, 1.0));
-      light = mix(light, wxFogColor, smoothstep(wxFogNear, wxFogFar, t));
-      float absorb = 1.0 - exp(-rho * ds * wxDeck.w);
-      entry = min(entry, t);
-      moment += T * absorb * (t + ds * 0.5);
-      scatter += (T * absorb) * light;
-      T *= 1.0 - absorb;
+  float a = (910.0-cameraPosition.y)/d.y, b = (2090.0-cameraPosition.y)/d.y;
+  float start = max(0.0,min(a,b)), end = min(min(limit,64000.0),max(a,b));
+  if (start>=end) return;
+  vec3 startPoint = cameraPosition+d*start;
+  vec2 q = startPoint.xz+wxDrift;
+  ivec2 stride = ivec2(sign(d.xz));
+  ivec2 index = ivec2(floor(q/cellSize));
+  vec2 boundary = (vec2(index)+step(vec2(0),d.xz))*cellSize;
+  vec2 inv = 1.0/max(abs(d.xz),vec2(1e-9));
+  vec2 crossing = start+abs(boundary-q)*inv;
+  if (stride.x==0) crossing.x=1e20;
+  if (stride.y==0) crossing.y=1e20;
+  float t = start, T = 1.0, moment = 0.0;
+  vec3 scatter = vec3(0);
+  // Walk actual cell boundaries. Empty foreground can never use up a
+  // detail-step budget and leave distant clouds half drawn.
+  for (int i=0; i<42; i++) {
+    float next = min(end,min(crossing.x,crossing.y));
+    CumulusCell cell = cumulusCell(index);
+    vec3 localOrigin = rotateCell(cell,cameraPosition-cell.centre)/cell.size;
+    vec3 v = rotateCell(cell,d)/cell.size;
+    vec3 reciprocal = mix(vec3(-1),vec3(1),greaterThanEqual(v,vec3(0)))/max(abs(v),vec3(1e-12));
+    vec3 ta = (hullLo-localOrigin)*reciprocal, tb = (hullLo+hullSpan-localOrigin)*reciprocal;
+    vec3 nearT = min(ta,tb), farT = max(ta,tb);
+    float lo = max(t,max(nearT.x,max(nearT.y,nearT.z)));
+    float hi = min(next,min(farT.x,min(farT.y,farT.z)));
+    if (hi>lo) {
+      vec3 sun = rotateCell(cell,wxSunDir);
+      float anchor = dot(cell.centre-cameraPosition,d);
+      float footprint = max(0.0,anchor)*wxPixelAngle;
+      float ds = max((hi-lo)/48.0,38.0+footprint*0.60);
+      // Quadrature planes travel with the cloud. Integrate partial cells at
+      // both ends so entering a cloud or changing view never pops a sample.
+      float s = lo, plane = anchor+(floor((lo-anchor)/ds)+1.0)*ds;
+      for (int j=0; j<50; j++) {
+        float stop = min(hi,plane), mid = (s+stop)*0.5;
+        vec3 n;
+        float sd = cumulusSample(cell,localOrigin+v*mid,footprint,n);
+        float blur = min(90.0,footprint*0.35);
+        float rho = 1.0-smoothstep(-45.0-blur,32.0+blur,sd);
+        float absorb = 1.0-exp(-rho*(stop-s)*wxDeck.w);
+        if (absorb>0.0) {
+          float upper = smoothstep(980.0,1540.0,cameraPosition.y+d.y*mid);
+          float direct = clamp(0.38+0.69*dot(n,sun),0.0,1.0);
+          float rim = pow(max(dot(d,wxSunDir),0.0),7.0)*(1.0-rho);
+          vec3 light = mix(wxShade*0.90,wxLit,clamp(0.14+0.55*direct+0.22*upper+0.22*rim,0.0,1.0));
+          float hazeEnd = min(wxFogFar,64000.0);
+          light = mix(light,wxFogColor,smoothstep(min(wxFogNear,0.65*hazeEnd),hazeEnd,mid));
+          entry = min(entry,s);
+          moment += T*absorb*mid;
+          scatter += T*absorb*light;
+          T *= 1.0-absorb;
+        }
+        if (stop>=hi || T<0.002) break;
+        s = stop; plane += ds;
+      }
     }
-    t += ds;
+    if (next>=end || T<0.002) break;
+    bvec2 advance = lessThanEqual(crossing,crossing.yx);
+    if (advance.x) { index.x+=stride.x; crossing.x+=cellSize*inv.x; }
+    if (advance.y) { index.y+=stride.y; crossing.y+=cellSize*inv.y; }
+    t = next;
   }
   cloud = vec4(scatter, 1.0-T);
   if (cloud.a > 0.0001) meanDepth = moment/cloud.a;
@@ -263,12 +309,22 @@ void traceDeck(vec3 d, float limit) {
     float t0 = max(min(ta, tb), 0.0);
     float tEnd = min(max(ta, tb), limit);   // beyond full haze cloud and sky are one colour
     if (tEnd <= t0) return;
+    #ifndef WX_PATCHY
+      float aCore = (wxDeck.x+wxShape.z+wxShape.w-ori.y)/d.y;
+      float bCore = (wxDeck.y-wxShape.x-wxShape.w-ori.y)/d.y;
+      float front = max(t0,min(aCore,bCore)), back = min(tEnd,max(aCore,bCore));
+      // Use the ray budget on the ragged surface we can see. Eight optical
+      // depths inside the guaranteed core, transmission is below one part in 2900.
+      if (back-front > 8.0/wxDeck.w) tEnd = min(tEnd,front+8.0/wxDeck.w);
+    #else
+      tEnd = min(tEnd,wxFogFar);
+      if (tEnd<=t0) return;
+    #endif
 
     // one pixel as a tangent, and how much longer than wide its footprint
     // on a level surface is (1.8 straight down … 20 at the horizon)
     float pix = wxPixelAngle;
     float foot1 = pix * (1.2 + 0.6 / (abs(d.y) + 0.03));
-    float yMid = 0.5 * (wxDeck.x + wxDeck.y);
     float aoLo = wxDeck.y - wxShape.x;
     float aoK = 1.0 / wxShape.x;   // across the relief of the general top: towers are simply brightest
 
@@ -278,78 +334,58 @@ void traceDeck(vec3 d, float limit) {
     float sIll = 0.0;
     float sAo = 0.0;
     float sThick = 0.0;
-    float tOut = t0 > 0.0 ? t0 : -1.0;   // the last sample that was in clear air, and its depth
-    float mOut = -1.0;
-    float litE = -1.0;    // light at the surface the ray came in through (< 0: the eye is in cloud)
-    float yt, yb, ht, gap;
-    for (int i = 0; i < 64; i++) {
-      if (i >= wxBudget || t >= tEnd || T < 0.003) break;
-      vec3 p = ori + d * t;
-      float foot = t * foot1;
-      float lod = clamp(log2(max(foot, 1.0) / TEXEL), 0.0, 8.0);
-      float fl = smoothstep(0.5, 1.0, t / wxFlat);
-      surf(p.xz, lod, fl, p.y, yt, yb, ht, gap);
-      float m = min(yt - p.y, p.y - yb);
-      float dsMin = max(8.0, foot * 0.5);
-      float ds;
-      if (m <= 0.0) {
-        // clear air: as far as the clearance allows for a surface this steep
-        tOut = t;
-        mOut = m - gap - 0.01;
-        ds = clamp((gap - m) / (abs(d.y) + wxSlope * (1.0 - fl) + 0.03), dsMin, max(1200.0, t * 0.35));
-        // a ray still skimming with the budget running out strides on
-        ds *= 1.0 + max(float(i) - float(wxBudget) * 0.6, 0.0) * 0.14;
-      } else {
-        if (tOut >= 0.0) {
-          // stepped in from clear air: find where (the edge then lies on
-          // the surface itself, not on a ring of step lengths). False
-          // position: the depth is close to linear along the ray, so three
-          // goes land within a metre or two — plain bisection of a far
-          // step left terraces, drawn as contour lines.
-          float lo = tOut;
-          float hi = t;
-          float mLo = mOut;
-          float mHi = m;
-          for (int k = 0; k < 3; k++) {
-            float tm = lo + (hi - lo) * clamp(-mLo / (mHi - mLo), 0.08, 0.92);
-            vec3 pm = ori + d * tm;
-            surf(pm.xz, lod, fl, pm.y, yt, yb, ht, gap);
-            float mm = min(yt - pm.y, pm.y - yb);
-            if (mm > 0.0) { hi = tm; mHi = mm; } else { lo = tm; mLo = mm - 0.01; }
-          }
-          t = lo + (hi - lo) * clamp(-mLo / (mHi - mLo), 0.0, 1.0);
-          p = ori + d * t;
-          surf(p.xz, lod, fl, p.y, yt, yb, ht, gap);
-          m = max(min(yt - p.y, p.y - yb), 0.0);
-          tOut = -1.0;
-          // in through the top: sunlit. In through the base: shade. The
-          // flank of a cloud body: by how far up it
-          litE = smoothstep(0.2, 0.55, (p.y - yb) / max(yt - yb, 1.0));
+    // Treat top and base as two locally linear height fields. Clip each ray
+    // interval against BOTH, then integrate its diffuse edges analytically.
+    // A grazing ray can cross a whole layer between two clear endpoints.
+    float yt,yb,ht;
+    float horizontal = max(length(d.xz),0.02);
+    float growth = max(0.027, exp(log((tEnd+1300.0)/(t0+1300.0))/float(wxBudget))-1.0);
+    float lod = clamp(log2(max(t*foot1,1.0)/TEXEL),0.0,8.0);
+    surf((ori+d*t).xz,lod,smoothstep(0.5,1.0,t/wxFlat),yt,yb,ht);
+    for (int i=0; i<64; i++) {
+      if (i>=wxBudget || t>=tEnd || T<0.002) break;
+      float next = min(tEnd,t+growth*(1300.0+t)/horizontal);
+      vec3 p = ori+d*t, q = ori+d*next;
+      float nextTop,nextBase,nextHeight;
+      float foot = max(next*foot1,(next-t)*horizontal*0.75);
+      lod = clamp(log2(max(foot,1.0)/TEXEL),0.0,8.0);
+      surf(q.xz,lod,smoothstep(0.5,1.0,next/wxFlat),nextTop,nextBase,nextHeight);
+      vec2 m0 = vec2(yt-p.y,p.y-yb), m1 = vec2(nextTop-q.y,q.y-nextBase);
+      if (all(greaterThan(max(m0,m1),vec2(0)))) {
+        vec2 change = m1-m0;
+        vec2 crossAt = -m0 / mix(vec2(1),change,greaterThan(abs(change),vec2(1e-6)));
+        vec2 enter = mix(vec2(0),crossAt,lessThan(m0,vec2(0)));
+        vec2 leave = mix(vec2(1),crossAt,lessThan(m1,vec2(0)));
+        float lo = max(0.0,max(enter.x,enter.y)), hi = min(1.0,min(leave.x,leave.y));
+        if (hi>lo) {
+          float split = lo;
+          if (abs(change.x-change.y)>1e-5) split = clamp((m0.y-m0.x)/(change.x-change.y),lo,hi);
+          vec2 low = m0+lo*change, high = m0+hi*change, middle = m0+split*change;
+          float m = min(middle.x,middle.y);
+          float tau = wxDeck.w*(next-t)*(
+            (split-lo)*meanDensity(min(low.x,low.y),m,wxShape.w) +
+            (hi-split)*meanDensity(m,min(high.x,high.y),wxShape.w));
+          float w = T*(1.0-exp(-tau));
+          float location = mix(lo,hi,tau<0.08 ? 0.5-tau/12.0 : 1.0/tau-1.0/(exp(min(tau,20.0))-1.0));
+          float depth = mix(t,next,location), top = mix(yt,nextTop,location), base = mix(yb,nextBase,location);
+          float y = ori.y + depth*d.y;
+          float light = exp(-max(0.0,top-y)*INV_ABSORB);
+          // Broken flanks can be lit from the side above their shaded bases.
+          light = mix(light,max(light,smoothstep(0.25,0.85,(y-base)/max(1.0,top-base))),
+            0.45*(1.0-smoothstep(160.0,600.0,top-base)));
+          sT += w*depth;
+          sIll += w*light;
+          sAo += w*clamp((mix(ht,nextHeight,location)-aoLo)*aoK,0.0,1.0);
+          sThick += w*under(top,base);
+          if (tau>0.00001) entry = min(entry,mix(t,next,lo));
+          T -= w;
         }
-        // resolve the diffuse edge: no more than half of it per step
-        ds = min(max(wxShape.w * 0.3, max(14.0, dsMin)), wxShape.w * 0.5 / max(abs(d.y), 0.06));
-        ds = min(max(ds, 0.65 * max(0.0, m - wxShape.w)), tEnd - t);
-        m += 0.5 * ds * min(abs(d.y), 0.5);   // the density half a step on
-        float rho = smoothstep(0.0, wxShape.w, m);
-        float a = 1.0 - exp(-wxDeck.w * rho * ds);
-        if (a > 0.0001) entry = min(entry, t);
-        float w = T * a;
-        sT += w * (t + ds * 0.4);
-        sIll += w * (litE >= 0.0 ? litE : exp(-(yt - p.y) * INV_ABSORB));
-        sAo += w * clamp((ht - aoLo) * aoK, 0.0, 1.0);
-        sThick += w * under(yt, yb);
-        T *= 1.0 - a;
       }
-      t += ds;
+      t = next; yt = nextTop; yb = nextBase; ht = nextHeight;
     }
-
     // A solid deck has a continuous, full-density core even if a grazing
     // ray spent its sampling budget tracing the relief on top.
     #ifndef WX_PATCHY
-      float aCore = (wxDeck.x + wxShape.z + wxShape.w - ori.y) / d.y;
-      float bCore = (wxDeck.y - wxShape.x - wxShape.w - ori.y) / d.y;
-      float front = max(t0, min(aCore,bCore));
-      float back = min(tEnd, max(aCore,bCore));
       if (back > front) {
         float coreT = exp(-wxDeck.w * (back-front));
         float fill = max(T-coreT, 0.0);
@@ -366,19 +402,23 @@ void traceDeck(vec3 d, float limit) {
 
     float tc = sT / w;
     float ill = sIll / w;
-    vec3 col = wxShade * (1.1 - 0.34 * sThick / w);
+    // Diffuse skylight below a deck averages over the surrounding cloud.
+    // Fine scud still shapes the extinction, but its individual crests
+    // should not carry bright outlines when seen from underneath.
+    vec3 q = ori + d*tc;
+    float foot = tc*foot1;
+    float surfaceLod = clamp(log2(max(foot,1.0)/TEXEL),0.0,8.0), h0;
+    surf(q.xz,max(surfaceLod,3.6),smoothstep(0.5,1.0,tc/wxFlat),yt,yb,h0);
+    vec3 col = wxShade * (1.08 - 0.10*sThick/w - 0.24*under(yt,yb));
     if (ill > 0.02) {
       // the lit top: bright domes over dimmer valleys, modelled by the sun.
       // The slope is taken across more than a texel (and more than the
       // footprint): finer, and every texel edge is a crease
-      vec3 q = ori + d * tc;
-      float foot = tc * foot1;
-      float lod = clamp(log2(max(foot, 1.0) / TEXEL), 0.0, 8.0);
       float e = max(${f1((FIELD_TILE / FIELD_N) * 1.5)}, foot * 1.5);
-      float h0, hx, hz;
-      surf(q.xz, lod, 0.0, yMid, yt, yb, h0, gap);
-      surf(q.xz + vec2(e, 0.0), lod, 0.0, yMid, yt, yb, hx, gap);
-      surf(q.xz + vec2(0.0, e), lod, 0.0, yMid, yt, yb, hz, gap);
+      float hx, hz;
+      surf(q.xz, surfaceLod, 0.0, yt, yb, h0);
+      surf(q.xz + vec2(e, 0.0), surfaceLod, 0.0, yt, yb, hx);
+      surf(q.xz + vec2(0.0, e), surfaceLod, 0.0, yt, yb, hz);
       vec3 n = normalize(vec3(h0 - hx, e, h0 - hz));
       float rim = pow(max(dot(d, wxSunDir), 0.0), 8.0) * (1.0 - w) * 0.32;
       float lam = clamp(dot(n, wxSunDir) * 0.85 + 0.3, 0.0, 1.0);
@@ -442,22 +482,24 @@ function fieldTexture(f: CloudFields): THREE.DataTexture {
 // One bounded weather evaluation per view ray, reused across scene materials.
 // RGBA8 is filterable and renderable on WebGL2 without optional extensions.
 const PASS_VERTEX = /* glsl */ `
-  uniform mat3 wxRotation;
-  uniform vec4 wxProjection;
+  in vec3 weatherDirection;
   out vec3 direction;
   out vec2 plane;
   void main() {
     plane = position.xy;
-    direction = wxRotation * vec3((plane + wxProjection.zw) * wxProjection.xy, -1.0);
+    direction = weatherDirection;
     gl_Position = vec4(plane, 0.0, 1.0);
   }
 `;
 const DEPTH_CODEC = /* glsl */ `
-  vec2 encodeDistance(float t) {
-    float n = clamp(log2(1.0 + t) / 19.0, 0.0, 1.0) * 255.0;
+  vec2 encodeDistance(float t,float weight) {
+    float n = clamp(log2(1.0 + t) / 19.0, 0.0, 1.0) * weight * 255.0;
     return vec2(floor(n)/255.0, fract(n));
   }
-  float decodeDistance(vec2 rg) { return exp2(19.0 * dot(rg, vec2(1.0, 1.0/255.0))) - 1.0; }
+  float decodeDistance(vec2 rg,float weight) {
+    float n = dot(rg, vec2(1.0, 1.0/255.0)) / max(weight,0.001);
+    return exp2(19.0 * min(n,1.0)) - 1.0;
+  }
 `;
 const PASS_FRAGMENT = /* glsl */ `
   in vec3 direction;
@@ -471,6 +513,7 @@ const PASS_FRAGMENT = /* glsl */ `
   #elif defined(WX_FOG)
     layout(location=0) out vec4 lowNear;
     layout(location=1) out vec4 lowFar;
+    layout(location=2) out vec4 fogLight;
   #endif
   void main() {
     vec3 d = normalize(direction);
@@ -483,12 +526,19 @@ const PASS_FRAGMENT = /* glsl */ `
     #if defined(WX_RAIN) || defined(WX_FOG)
       traceLow(d, lowNear, lowFar);
     #endif
+    #ifdef WX_FOG
+      fogLight = vec4(lowLight,0,0,1);
+    #endif
     #ifndef WX_FOG
       radiance = cloud;
+      // Filter hit depths with the same coverage as the radiance. An empty
+      // neighbour supplies zero weight when a foreground surface meets an edge.
+      float weight = floor(cloud.a*255.0+0.5)/255.0;
+      float path = max(meanDepth-entry,0.0);
       #ifdef WX_RAIN
-        depths = vec4(encodeDistance(entry), log2(1.0 + max(meanDepth-entry,0.0))/19.0, showerLight);
+        depths = vec4(encodeDistance(entry,weight),weight*log2(1.0+path)/19.0,lowLight);
       #else
-        depths = vec4(encodeDistance(entry), encodeDistance(meanDepth));
+        depths = vec4(encodeDistance(entry,weight),encodeDistance(path,weight));
       #endif
     #endif
   }
@@ -500,12 +550,14 @@ const SHADOW_FRAGMENT = /* glsl */ `
   void main() {
     vec2 p = wxShadowCentre + plane * 8000.0 - wxDrift;
     #ifdef WX_CUMULUS
-      float stepToEdge;
-      float sd = wxCumulus(vec3(p.x, 1160.0, p.y), 0.0, stepToEdge);
+      CumulusCell cell = cumulusCell(ivec2(floor((p+wxDrift)/cellSize)));
+      vec3 local = rotateCell(cell,vec3(p.x,1160.0,p.y)-cell.centre)/cell.size;
+      vec3 normal;
+      float sd = cumulusSample(cell,local,0.0,normal);
       float shade = 1.0 - smoothstep(-65.0,130.0,sd);
     #else
-      float yt,yb,ht,gap;
-      surf(p,1.5,0.0,wxDeck.x,yt,yb,ht,gap);
+      float yt,yb,ht;
+      surf(p,1.5,0.0,yt,yb,ht);
       float shade = smoothstep(0.0,330.0,yt-yb);
     #endif
     result = vec4(shade);
@@ -513,17 +565,17 @@ const SHADOW_FRAGMENT = /* glsl */ `
 `;
 const COMPOSITE = /* glsl */ `
   uniform sampler2D wxCloud, wxDepths, wxLowNear, wxLowFar, wxShadow;
-  uniform vec2 wxResolution, wxDrift, wxShadowCentre;
+  uniform sampler2D wxFogLighting;
+  uniform vec2 wxDrift, wxShadowCentre;
   uniform vec4 wxDeck, wxShape;
   uniform vec3 wxShade, wxLit, wxSunDir, wxFogColor;
   uniform float wxFogFar;
   ${DEPTH_CODEC}
   ${LOW_GEOMETRY}
-  float opticalDepth(vec2 uv, vec2 span, float distance) {
+  ${WEATHER_UV}
+  float opticalDepth(vec4 first, vec4 last, vec2 span, float distance) {
     float path = min(span.y, distance) - span.x;
     if (path <= 0.0) return 0.0;
-    vec4 first = texture2D(wxLowNear, uv);
-    vec4 last = texture2D(wxLowFar, uv);
     float value = 0.0, previous = 0.0;
     for (int i=0; i<8; i++) {
       float end = min(lowBins[i],span.y-span.x);
@@ -543,9 +595,9 @@ const COMPOSITE = /* glsl */ `
     #endif
   }
   vec3 weatherAlongRay(vec3 source, vec3 ray, float lamp, bool surface) {
-    vec2 uv = gl_FragCoord.xy / wxResolution;
     float distance = length(ray);
     vec3 d = ray / max(distance,0.0001);
+    vec2 uv = weatherUV(d);
     float dy = abs(d.y)<1e-5 ? (d.y<0.0 ? -1e-5 : 1e-5) : d.y;
     float lampScale = mix(1.0,0.72,lamp);
     #ifdef WX_PATCHY
@@ -562,31 +614,39 @@ const COMPOSITE = /* glsl */ `
       }
     #endif
     #if defined(WX_FOG) || defined(WX_RAIN)
-      float lowT = exp(-opticalDepth(uv,lowSegment(cameraPosition.y,dy),distance)*lampScale);
+      vec4 nearDepths = texture2D(wxLowNear,uv), farDepths = texture2D(wxLowFar,uv);
+      vec2 span = lowSegment(cameraPosition.y,dy);
+      float lowTau = opticalDepth(nearDepths,farDepths,span,distance)*lampScale;
       #ifdef WX_FOG
         float sunward = pow(max(dot(d,wxSunDir),0.0),6.0);
-        vec3 mist = mix(wxShade,wxLit,0.36+0.2*sunward+0.12*smoothstep(40.0,210.0,cameraPosition.y));
-        return wxMix(mist,source,lowT);
+        vec3 mist = mix(wxShade,wxLit,clamp(texture2D(wxFogLighting,uv).r+0.2*sunward,0.0,1.0));
+        return wxMix(mist,source,exp(-lowTau));
       #else
         vec4 depths = texture2D(wxDepths,uv);
         vec3 shower = mix(wxShade*vec3(0.48,0.54,0.64), mix(wxFogColor,wxLit,0.35), depths.a);
-        bool below = cameraPosition.y < wxDeck.x + wxShape.z;
-        if (!below) source = wxMix(shower,source,lowT);
+        float rainInFront = lowTau;
       #endif
     #endif
     #ifndef WX_FOG
       vec4 cloud = texture2D(wxCloud,uv);
       if (cloud.a>0.001) {
         float opacity = cloud.a;
+        #ifdef WX_RAIN
+          float front = decodeDistance(depths.rg,cloud.a);
+          if (front < min(span.y,distance)) {
+            rainInFront = min(lowTau,opticalDepth(nearDepths,farDepths,span,front)*lampScale);
+            source = wxMix(shower,source,exp(rainInFront-lowTau));
+          }
+        #endif
         if (surface || lamp>0.0) {
           #ifndef WX_RAIN
             vec4 depths = texture2D(wxDepths,uv);
+            float front = decodeDistance(depths.rg,cloud.a);
           #endif
-          float front = decodeDistance(depths.rg);
           #ifdef WX_RAIN
-            float meanPath = exp2(19.0*depths.b)-1.0;
+            float meanPath = exp2(19.0*min(depths.b/cloud.a,1.0))-1.0;
           #else
-            float meanPath = decodeDistance(depths.ba)-front;
+            float meanPath = decodeDistance(depths.ba,cloud.a);
           #endif
           float lengthScale = max(1.0/wxDeck.w,meanPath);
           opacity = min(opacity,1.0-exp(-max(distance-front,0.0)/lengthScale));
@@ -596,7 +656,7 @@ const COMPOSITE = /* glsl */ `
         source = wxMix(cloud.rgb/cloud.a, source, trans);
       }
       #ifdef WX_RAIN
-        if (below) source = wxMix(shower,source,lowT);
+        source = wxMix(shower,source,exp(-rainInFront));
       #endif
     #endif
     return source;
@@ -620,6 +680,31 @@ function showerTexture(): THREE.DataTexture {
   return tex;
 }
 
+// The six lobes and their lighting normals are identical in each cloud's unit
+// frame. Trilinear interpolation needs one small RGBA8 read per density sample.
+function cumulusTexture(): THREE.Data3DTexture {
+  const n = 48, values = new Float32Array(n**3), data = new Uint8Array(n**3*4);
+  const at = (x: number,y: number,z: number) => (z*n+y)*n+x;
+  for (let z=0; z<n; z++) for (let y=0; y<n; y++) for (let x=0; x<n; x++)
+    values[at(x,y,z)] = cumulusHull(-1.4+2.8*(x+0.5)/n,-0.28+1.64*(y+0.5)/n,-1.4+2.8*(z+0.5)/n);
+  for (let z=0; z<n; z++) for (let y=0; y<n; y++) for (let x=0; x<n; x++) {
+    const i = at(x,y,z);
+    const gx = (values[at(Math.min(n-1,x+1),y,z)]-values[at(Math.max(0,x-1),y,z)])/2.8;
+    const gy = (values[at(x,Math.min(n-1,y+1),z)]-values[at(x,Math.max(0,y-1),z)])/1.64;
+    const gz = (values[at(x,y,Math.min(n-1,z+1))]-values[at(x,y,Math.max(0,z-1))])/2.8;
+    const len = Math.max(1e-8,Math.hypot(gx,gy,gz));
+    data[4*i] = Math.round(255*THREE.MathUtils.clamp(0.5+values[i]/1.4,0,1));
+    data[4*i+1] = Math.round(127.5*(1+gx/len));
+    data[4*i+2] = Math.round(127.5*(1+gy/len));
+    data[4*i+3] = Math.round(127.5*(1+gz/len));
+  }
+  const texture = new THREE.Data3DTexture(data,n,n,n);
+  texture.format = THREE.RGBAFormat;
+  texture.minFilter = texture.magFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 export class CloudDeckView {
   readonly fields: CloudFields | null;
   private uniforms: Record<string, THREE.IUniform> = {};
@@ -634,12 +719,14 @@ export class CloudDeckView {
   private readonly passScene = new THREE.Scene();
   private readonly flags: string;
   private fieldTarget?: THREE.WebGLRenderTarget;
-  private weatherPass?: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
-  private shadowPass?: THREE.ShaderMaterial;
+  private atlas?: WeatherAtlas;
+  private viewport = new THREE.Vector4();
+  private viewRays = new THREE.Matrix3();
+  private shadowScene?: THREE.Scene;
   private shadowTarget?: THREE.WebGLRenderTarget;
   private shadowCentre = new THREE.Vector2(Infinity, Infinity);
   private fallShear = new THREE.Vector2();
-  private passWidth = 448;
+  private faceSize = 352;
 
   private readonly groundByte = (ix: number, iz: number): number => {
     const x = ix - this.gridX, z = iz - this.gridZ;
@@ -661,6 +748,7 @@ export class CloudDeckView {
     }
     this.uniforms = {
       wxField: { value: this.fields ? fieldTexture(this.fields) : null },
+      wxHull: { value: deck.cumulus ? cumulusTexture() : null },
       wxDrift: { value: this.drift },
       wxDeck: { value: new THREE.Vector4(deck.base, deck.top, deck.cover, VIS_EXTINCTION / wx.cloudVis) },
       wxShape: { value: new THREE.Vector4(deck.relief, deck.towers, deck.ragged, deck.soft) },
@@ -668,44 +756,53 @@ export class CloudDeckView {
       wxThick: { value: new THREE.Vector3(deck.cover < 0.99 ? 0 : deck.top - deck.relief - deck.base - deck.ragged,
         1 / (deck.cover < 0.99 ? deck.top - deck.base + deck.towers : deck.relief + deck.towers * 0.6 + deck.ragged),
         1 / Math.max(deck.ragged, 1)) },
-      wxLumpy: { value: deck.lumpy }, wxSlope: { value: 0.6 }, wxFlat: { value: 40000 },
+      wxLumpy: { value: deck.lumpy }, wxFlat: { value: 40000 },
       wxLit: { value: lit }, wxShade: { value: shade }, wxSunDir: { value: sunDir },
       wxFogColor: { value: fogColor }, wxFogNear: { value: 2000 }, wxFogFar: { value: 7000 },
       wxBudget: { value: 64 },
       wxRainSigma: { value: VIS_EXTINCTION / wx.vis }, wxPixelAngle: { value: 0.002 },
       wxGrid: { value: new THREE.Vector4(0, 0, this.gridSize, 0) }, wxTerrain: { value: this.gridTexture },
-      wxRotation: { value: new THREE.Matrix3() }, wxProjection: { value: new THREE.Vector4() },
       wxShower: { value: wx.rain ? showerTexture() : null }, wxFallShear: { value: this.fallShear },
-      wxResolution: { value: new THREE.Vector2() }, wxShadowCentre: { value: this.shadowCentre },
+      wxFaceSize: { value: this.faceSize }, wxShadowCentre: { value: this.shadowCentre },
+      wxViewRays: { value: this.viewRays },
     };
     const targetOptions = { depthBuffer:false, minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter };
-    this.fieldTarget = new THREE.WebGLRenderTarget(1, 1, { ...targetOptions, count: wx.rain ? 4 : 2 });
+    this.fieldTarget = new THREE.WebGLRenderTarget(1, 1, { ...targetOptions, count: wx.rain ? 4 : wx.id==='fog' ? 3 : 2 });
     const textures = this.fieldTarget.textures;
     this.uniforms.wxCloud = { value:textures[0] };
     this.uniforms.wxDepths = { value:textures[1] };
     this.uniforms.wxLowNear = { value:textures[wx.rain ? 2 : 0] };
     this.uniforms.wxLowFar = { value:textures[wx.rain ? 3 : 1] };
+    if (wx.id === 'fog') {
+      textures[2].format = THREE.RedFormat;
+      this.uniforms.wxFogLighting = { value:textures[2] };
+    }
     const material = (code: string) => new THREE.ShaderMaterial({
       uniforms:this.uniforms, glslVersion:THREE.GLSL3, vertexShader:PASS_VERTEX,
       fragmentShader:this.flags + FIELD_GLSL + SHAPES + code,
       depthTest:false, depthWrite:false, blending:THREE.NoBlending, toneMapped:false,
     });
-    const triangle = new THREE.BufferGeometry();
-    triangle.setAttribute('position', new THREE.Float32BufferAttribute([-1,-1,0, 3,-1,0, -1,3,0],3));
-    this.weatherPass = new THREE.Mesh(triangle,material(LOW_GEOMETRY + LOW_TRACE + CLOUD_TRACE + DEPTH_CODEC + PASS_FRAGMENT));
-    this.weatherPass.frustumCulled = false;
-    this.passScene.add(this.weatherPass);
+    this.atlas = new WeatherAtlas();
+    const weatherPass = new THREE.Mesh(this.atlas.geometry,material(LOW_GEOMETRY + LOW_TRACE + CLOUD_TRACE + DEPTH_CODEC + PASS_FRAGMENT));
+    weatherPass.frustumCulled = false;
+    this.passScene.add(weatherPass);
     if (deck.cover < 0.99) {
       this.shadowTarget = new THREE.WebGLRenderTarget(192,192,targetOptions);
       this.uniforms.wxShadow = { value:this.shadowTarget.texture };
-      this.shadowPass = material(SHADOW_FRAGMENT);
+      const triangle = new THREE.BufferGeometry();
+      triangle.setAttribute('position', new THREE.Float32BufferAttribute([-1,-1,0, 3,-1,0, -1,3,0],3));
+      const shadowMesh = new THREE.Mesh(triangle,material(SHADOW_FRAGMENT));
+      shadowMesh.frustumCulled = false;
+      this.shadowScene = new THREE.Scene();
+      this.shadowScene.add(shadowMesh);
     }
   }
 
-  setQuality(low: boolean): void {
+  setQuality(quality: Quality): void {
     if (!this.wx.deck) return;
-    this.uniforms.wxBudget.value = low ? 44 : 64;
-    this.passWidth = low ? 288 : 448;
+    this.uniforms.wxBudget.value = quality === 'low' ? 48 : 64;
+    this.faceSize = {low:256,medium:352,high:448}[quality];
+    this.uniforms.wxFaceSize.value = this.faceSize;
   }
 
   private sampleGround(ix: number, iz: number): number {
@@ -797,31 +894,39 @@ export class CloudDeckView {
   }
 
   prepare(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): void {
-    if (!this.fieldTarget || !this.weatherPass) return;
-    const size = renderer.getDrawingBufferSize(this.uniforms.wxResolution.value);
-    const scale = Math.min(0.65, this.passWidth / Math.max(size.x, size.y, 1));
-    const width = Math.max(1, Math.round(size.x*scale)), height = Math.max(1, Math.round(size.y*scale));
-    this.fieldTarget.setSize(width,height);
+    if (!this.fieldTarget || !this.atlas) return;
+    const stride = this.faceSize+2;
+    this.fieldTarget.setSize(3*stride,2*stride);
     camera.updateMatrixWorld();
-    const p = camera.projectionMatrix.elements;
-    this.uniforms.wxProjection.value.set(1/p[0],1/p[5],p[8],p[9]);
-    this.uniforms.wxRotation.value.setFromMatrix4(camera.matrixWorld);
-    this.uniforms.wxPixelAngle.value = 2/(p[5]*height);
+    // A large triangle's interpolated position can wander by metres on the
+    // coarse-depth path. Use its depth only. Reconstruct its world direction
+    // per pixel, including off-centre projections, just as the water shader does.
+    const vp = renderer.getCurrentViewport(this.viewport);
+    const p = camera.projectionMatrix.elements, m = camera.matrixWorld.elements;
+    const rays = this.viewRays.elements;
+    for (let i=0; i<3; i++) {
+      const right = m[i] / p[0], up = m[i+4] / p[5];
+      rays[i] = 2*right/vp.z;
+      rays[i+3] = 2*up/vp.w;
+      rays[i+6] = right*(p[8]-1) + up*(p[9]-1) - m[i+8] - vp.x*rays[i] - vp.y*rays[i+3];
+    }
+    this.atlas.select(camera,this.faceSize);
+    this.uniforms.wxPixelAngle.value = 2/this.faceSize;
     const previous = renderer.getRenderTarget();
-    if (this.shadowTarget && this.shadowPass) {
+    if (this.shadowTarget && this.shadowScene) {
       const cx = 2000*Math.round((camera.position.x+this.drift.x)/2000);
       const cz = 2000*Math.round((camera.position.z+this.drift.y)/2000);
       if (cx !== this.shadowCentre.x || cz !== this.shadowCentre.y) {
         this.shadowCentre.set(cx,cz);
-        const weather = this.weatherPass.material;
-        this.weatherPass.material = this.shadowPass;
         renderer.setRenderTarget(this.shadowTarget);
-        renderer.render(this.passScene,camera);
-        this.weatherPass.material = weather;
+        renderer.render(this.shadowScene,camera);
       }
     }
     renderer.setRenderTarget(this.fieldTarget);
+    const autoClear = renderer.autoClear;
+    renderer.autoClear = false;
     renderer.render(this.passScene,camera);
+    renderer.autoClear = autoClear;
     renderer.setRenderTarget(previous);
   }
 
@@ -857,10 +962,10 @@ export class CloudDeckView {
       if (raw) {
         shader.fragmentShader = shader.fragmentShader.replace('// WEATHER_RAY', 'col = weatherAlongRay(col, weatherRay, 0.0, weatherSurface);');
       } else {
-        shader.vertexShader = 'varying vec3 wxRay;\n' + shader.vertexShader.replace('#include <fog_vertex>',
-          '#include <fog_vertex>\n wxRay = transpose(mat3(viewMatrix)) * mvPosition.xyz;');
-        shader.fragmentShader = 'varying vec3 wxRay;\n' + shader.fragmentShader.replace('#include <fog_fragment>',
-          '#include <fog_fragment>\n gl_FragColor.rgb = weatherAlongRay(gl_FragColor.rgb, wxRay, ' +
+        shader.vertexShader = 'varying float wxViewDepth;\n' + shader.vertexShader.replace('#include <fog_vertex>',
+          '#include <fog_vertex>\n wxViewDepth = -mvPosition.z;');
+        shader.fragmentShader = 'varying float wxViewDepth;\nuniform mat3 wxViewRays;\n' + shader.fragmentShader.replace('#include <fog_fragment>',
+          '#include <fog_fragment>\n vec3 wxRay = (wxViewRays * vec3(gl_FragCoord.xy,1.0)) * wxViewDepth;\n gl_FragColor.rgb = weatherAlongRay(gl_FragColor.rgb, wxRay, ' +
           (lamp ? '1.0, false' : '0.0, true') + ');');
       }
     };
