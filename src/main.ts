@@ -160,9 +160,12 @@ class Game {
   private lodTint = false;
   private fps = 0;
   private fpsFrames = 0;
+  private slowFrames = 0;
   private maxPixelRatio = 1;
   private slowSeconds = 0;
   private fastSeconds = 0;
+  private sinceScaleIncrease = Infinity;
+  private recoverySeconds = 12;
   private fpsT0 = 0;
 
   constructor() {
@@ -595,6 +598,8 @@ class Game {
     this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, q === 'low' ? 1 : 2);
     this.renderer.setPixelRatio(this.maxPixelRatio);
     this.slowSeconds = this.fastSeconds = 0;
+    this.sinceScaleIncrease = Infinity;
+    this.recoverySeconds = 12;
     if (q === 'low') {
       this.renderer.shadowMap.enabled = false;
       this.sky.setShadows(false);
@@ -1140,15 +1145,26 @@ class Game {
       this.slowSeconds = this.fastSeconds = 0;
       return;
     }
-    this.slowSeconds = this.fps < 30 ? this.slowSeconds + elapsed : 0;
+    // Loading a chunk or compiling a shader can depress the average even
+    // when nearly every frame meets its deadline. Resizing then makes the
+    // aircraft silhouette step onto a coarser grid for no sustained gain.
+    const sustained = this.slowFrames >= 0.45*this.fpsFrames;
+    this.slowSeconds = this.fps < 30 && sustained ? this.slowSeconds + elapsed : 0;
     this.fastSeconds = this.fps >= 50 ? this.fastSeconds + elapsed : 0;
+    this.sinceScaleIncrease += elapsed;
     const current = this.renderer.getPixelRatio();
-    let next = current;
+    const floor = Math.min(this.maxPixelRatio, Math.max(0.5, 900/Math.max(innerWidth,innerHeight)));
+    const levels = [1,0.84,0.70,0.58,0.48,0.36,0.25].map(scale=>Math.max(floor,this.maxPixelRatio*scale));
+    let next: number;
     if (this.slowSeconds >= 2) {
-      const floor = Math.min(this.maxPixelRatio, Math.max(0.5, 900/Math.max(innerWidth,innerHeight)));
-      next = Math.max(floor,current*0.82);
-    } else if (this.fastSeconds >= 12) {
-      next = Math.min(this.maxPixelRatio,current/0.90);
+      next = levels.find(ratio=>ratio<current-0.001) ?? floor;
+      if (this.sinceScaleIncrease<8) this.recoverySeconds = Math.min(96,2*this.recoverySeconds);
+    } else if (this.fastSeconds >= this.recoverySeconds) {
+      next = levels.reverse().find(ratio=>ratio>current+0.001) ?? this.maxPixelRatio;
+      if (next>current) {
+        if (this.sinceScaleIncrease>120) this.recoverySeconds=12;
+        this.sinceScaleIncrease=0;
+      }
     } else return;
     this.slowSeconds = this.fastSeconds = 0;
     if (next !== current) this.renderer.setPixelRatio(next);
@@ -1158,11 +1174,13 @@ class Game {
     this.timer.update();
     // frame-rate telemetry (autofly title)
     this.fpsFrames++;
+    if (this.timer.getDelta()>0.032) this.slowFrames++;
     const now = performance.now();
     if (now - this.fpsT0 >= 1000) {
       this.fps = Math.round((this.fpsFrames * 1000) / (now - this.fpsT0));
       this.adaptResolution((now-this.fpsT0)/1000);
       this.fpsFrames = 0;
+      this.slowFrames = 0;
       this.fpsT0 = now;
     }
     // tight clamp: a dropped frame slows the sim a hair instead of letting

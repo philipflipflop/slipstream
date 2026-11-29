@@ -3,7 +3,7 @@ import * as THREE from 'three';
 // For a given eye position a ray is a function of world direction alone.
 // These six tangent planes keep the sampling directions fixed while the pilot
 // pans, banks, changes FOV, or the renderer adjusts its drawing resolution.
-// The one-texel border is traced across each face seam for linear filtering.
+// Two gutter texels continue each face for the cubic reconstruction filter.
 const FACES = [
   [[1,0,0], [0,0,-1], [0,1,0]], [[-1,0,0], [0,0,1], [0,1,0]],
   [[0,1,0], [1,0,0], [0,0,-1]], [[0,-1,0], [1,0,0], [0,0,1]],
@@ -26,8 +26,24 @@ export const WEATHER_UV = /* glsl */ `
       p = vec2(d.z >= 0.0 ? d.x : -d.x, d.y) / a.z;
       cell = d.z >= 0.0 ? vec2(1,1) : vec2(2,1);
     }
-    float stride = wxFaceSize + 2.0;
-    return (cell + ((p*0.5+0.5)*wxFaceSize+1.0)/stride) / vec2(3,2);
+    float stride = wxFaceSize + 4.0;
+    return (cell + ((p*0.5+0.5)*wxFaceSize+2.0)/stride) / vec2(3,2);
+  }
+  // Cubic B-spline reconstructed by four hardware bilinear fetches. Use the
+  // same positive weights for extinction, premultiplied light and hit depths.
+  struct WeatherFilter { vec2 lo; vec2 hi; vec2 weight; };
+  WeatherFilter weatherFilter(vec2 uv) {
+    vec2 size=vec2(3,2)*(wxFaceSize+4.0);
+    vec2 p=uv*size-0.5, f=fract(p), g=1.0-f;
+    vec2 a=g*g*g/6.0, b=(4.0+f*f*(3.0*f-6.0))/6.0;
+    vec2 d=f*f*f/6.0, hi=1.0-a-b;
+    vec2 centre=floor(p)+0.5;
+    return WeatherFilter((centre-1.0+b/(a+b))/size,(centre+1.0+d/hi)/size,hi);
+  }
+  vec4 weatherSample(sampler2D field,WeatherFilter f) {
+    vec4 lower=mix(texture2D(field,f.lo),texture2D(field,vec2(f.hi.x,f.lo.y)),f.weight.x);
+    vec4 upper=mix(texture2D(field,vec2(f.lo.x,f.hi.y)),texture2D(field,f.hi),f.weight.x);
+    return mix(lower,upper,f.weight.y);
   }
 `;
 
@@ -47,7 +63,7 @@ export class WeatherAtlas {
     const positions: number[] = [], rays: number[] = [];
     for (const [face,[normal,right,up]] of FACES.entries()) {
       for (let j=0; j<=TILES; j++) for (let i=0; i<=TILES; i++) {
-        const u = (2*i/TILES-1)*(1+2/size), v = (2*j/TILES-1)*(1+2/size);
+        const u = (2*i/TILES-1)*(1+4/size), v = (2*j/TILES-1)*(1+4/size);
         positions.push(2*(face%3 + i/TILES)/3-1, Math.floor(face/3)+j/TILES-1, 0);
         for (let k=0; k<3; k++) rays.push(normal[k]+u*right[k]+v*up[k]);
       }
@@ -68,7 +84,7 @@ export class WeatherAtlas {
     if (size !== this.faceSize) this.rebuild(size);
     this.projection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
     const planes = this.frustum.setFromProjectionMatrix(this.projection).planes;
-    const half = (1+2/size)/TILES;
+    const half = (1+4/size)/TILES;
     const indices = this.indices.array;
     let changed = false;
     for (let face=0; face<FACES.length; face++) {
@@ -80,7 +96,7 @@ export class WeatherAtlas {
         const du = n.x*right[0]+n.y*right[1]+n.z*right[2];
         const dv = n.x*up[0]+n.y*up[1]+n.z*up[2];
         this.bounds[3*k] = n.x*normal[0]+n.y*normal[1]+n.z*normal[2]
-          + (half+4/size)*(Math.abs(du)+Math.abs(dv)) + (1-TILES)*half*du;
+          + (half+6/size)*(Math.abs(du)+Math.abs(dv)) + (1-TILES)*half*du;
         this.bounds[3*k+1] = 2*half*du;
         this.bounds[3*k+2] = dv;
       }

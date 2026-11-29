@@ -1,19 +1,21 @@
 /** Surface-bounded atmospheric transport, cloud fields and local rain streaks. */
 import * as THREE from 'three';
 import { makeRng } from '../core/math';
+import { AIR_SIZE, airBytes, AIR_GLSL, FOG_PHASE, SHOWER_PHASE } from './weatherPattern';
 import { WeatherAtlas, WEATHER_UV } from './weatherAtlas';
 import type { Quality } from '../save';
 import {
-  WeatherPreset, CloudFields, makeCloudFields, deckDensity, deckSurfaces, fogDensity, rainFootprint,
-  moistureAt, terrainMoisture, CUMULUS_CELL, cumulusHull, cumulusDistance, FOG_CELL, FOG_WAVES, FOG_CEILING,
-  VIS_EXTINCTION, SHOWER_TILE, weatherOffset, FIELD_N, FIELD_TILE, COVER_EDGE,
-  DETAIL_SCALE, DETAIL_OFF, DETAIL_COS, DETAIL_SIN, WARP, REGION, MEAN_TOP, MEAN_BASE, CLOUD_ABSORB,
+  WeatherPreset, CloudDeck, CloudFields, makeCloudFields, deckDensity, deckSurfaces, fogDensity, rainFootprint,
+  moistureAt, terrainMoisture, makeCumulusFields, FAIR_MID, FOG_CELL, FOG_CEILING,
+  VIS_EXTINCTION, weatherOffset, FIELD_N, FIELD_TILE, COVER_EDGE,
+  DETAIL_SCALE, DETAIL_OFF, DETAIL_COS, DETAIL_SIN, MEAN_TOP, MEAN_BASE, CLOUD_ABSORB,
 } from './weather';
 
 const f1 = (v: number): string => v.toFixed(4);
 const fe = (v: number): string => v.toExponential(8);
 
 const FIELD_GLSL = /* glsl */ `
+  ${AIR_GLSL}
   uniform vec4 wxGrid;
   uniform sampler2D wxTerrain;
   uniform float wxRainSigma;
@@ -57,16 +59,17 @@ const FIELD_GLSL = /* glsl */ `
   // onto the mean surfaces; ht = the top with its full relief (lighting).
   void surf(in vec2 xz, in float lod, in float fl, out float yt, out float yb, out float ht) {
     vec2 q = xz + wxDrift;
-    float reg = clamp(0.5
-      + ${f1(REGION[0][0])} * sin(q.x * ${fe(REGION[0][1])} + q.y * ${fe(REGION[0][2])} + ${f1(REGION[0][3])})
-      + ${f1(REGION[1][0])} * sin(q.x * ${fe(REGION[1][1])} + q.y * ${fe(REGION[1][2])} + ${f1(REGION[1][3])})
-      + ${f1(REGION[2][0])} * sin(q.x * ${fe(REGION[2][1])} + q.y * ${fe(REGION[2][2])} + ${f1(REGION[2][3])}), 0.0, 1.0);
-    vec2 uv = (q + vec2(
-      ${f1(WARP[0][0])} * sin(q.y * ${fe(WARP[0][1])} + ${f1(WARP[0][2])}) + ${f1(WARP[1][0])} * sin((q.x + q.y) * ${fe(WARP[1][1])} + ${f1(WARP[1][2])}),
-      ${f1(WARP[2][0])} * sin(q.x * ${fe(WARP[2][1])} + ${f1(WARP[2][2])}) + ${f1(WARP[3][0])} * sin((q.x - q.y) * ${fe(WARP[3][1])} + ${f1(WARP[3][2])})
-    )) * INV_TILE;
+    vec3 field = weatherDomain(q);
+    vec2 uv = field.xy * INV_TILE;
+    float reg = field.z;
     vec3 a = textureLod(wxField, uv, lod).rgb;
-    float amp = wxShape.x * (0.4 + 0.6 * reg);
+    #ifdef WX_CUMULUS
+      yt = ${f1(FAIR_MID)} + 1000.0*a.g*(0.65+0.55*reg);
+      yb = ${f1(FAIR_MID)} + 1000.0*a.r;
+      ht = a.b; // sunlight on the local puff, filtered at the same footprint
+      return;
+    #endif
+    float amp = wxShape.x * (wxDeck.z >= 0.99 ? 0.72+0.28*reg : 0.4+0.6*reg);
     float tw = wxShape.y * smoothstep(0.62, 0.97, a.b) * smoothstep(0.35, 0.65, reg) * (0.7 + 0.3 * a.g);
     float e = 1.0;
     float mid = 0.5 * (wxDeck.x + wxDeck.y);
@@ -115,10 +118,9 @@ const LOW_GEOMETRY = /* glsl */ `
 `;
 
 const LOW_TRACE = /* glsl */ `
-  uniform sampler2D wxShower;
   uniform vec2 wxFallShear;
   float lowLight = 0.0;
-  float lowDensity(vec3 p, float range, float halfDy, out float light) {
+  float lowDensity(vec3 p, float range, float halfDy, float footprint, out float light) {
     vec2 q = p.xz + wxDrift;
     light = 0.0;
     #ifdef WX_FOG
@@ -126,28 +128,25 @@ const LOW_TRACE = /* glsl */ `
       // This band ends inside every position of the sliding moisture grid.
       // Its integer-cell updates cannot change a distant bank in one frame.
       float moisture = mix(textureLod(wxTerrain,uv,0.0).r,0.35,smoothstep(12000.0,18000.0,range));
-      float waves = 0.52 + 0.24 * cos(dot(q, vec2(0.00062, 0.00031)))
-        + 0.18 * cos(dot(q, vec2(-0.00017, 0.00115))) + 0.06 * sin(dot(q, vec2(0.0027, 0.0017)));
-      float bank = smoothstep(0.27, 0.76, waves + moisture * 0.24);
-      float ripple = 0.0, slope = 0.0;
-      ${FOG_WAVES.map(([amp,kx,kz,phase]) => `{
-        vec2 k = vec2(${fe(kx)},${fe(kz)});
-        float angle = dot(q,k)+${f1(phase)};
-        ripple += ${f1(amp)}*sin(angle);
-        slope += ${f1(amp)}*cos(angle)*dot(k,wxSunDir.xz);
-      }`).join('\n')}
-      float top = 40.0 + (128.0+ripple)*bank + 50.0*moisture;
-      light = mix(0.36,clamp(0.62-1.8*slope,0.25,0.88),smoothstep(top-85.0,top-10.0,p.y));
+      vec2 pAir = weatherDomain(q).xy;
+      float a = airNoise(mat2(0.86,-0.51,0.51,0.86)*pAir/vec2(4400,3700)+vec2(${FOG_PHASE})).r;
+      float b = airNoise(mat2(0.42,0.91,-0.91,0.42)*pAir/vec2(1730,1900)).b;
+      b = mix(b,0.5,smoothstep(650.0,2300.0,footprint));
+      float bank = smoothstep(0.31,0.66,0.67*a+0.33*b+(moisture-0.35)*0.28);
+      float top = 40.0+(110.0+36.0*b)*bank+50.0*moisture;
+      light = mix(0.34,0.46+0.29*b,smoothstep(top-85.0,top-10.0,p.y));
       return wxDeck.w*bank*meanDensity(top-p.y-halfDy,top-p.y+halfDy,55.0);
     #else
-      vec2 uv = (q + wxFallShear * clamp(p.y, 0.0, wxDeck.x + wxShape.z)) / ${f1(SHOWER_TILE)};
-      vec2 rain = textureLod(wxShower, uv, 0.0).rg;
-      // Diffuse light picks out adjacent fallstreaks. More distant shafts
-      // take on the horizon light through the air in front of them.
-      float streak = smoothstep(0.18,0.86,rain.g);
+      vec2 pAir=weatherDomain(q+wxFallShear*clamp(p.y,0.0,wxDeck.x+wxShape.z)).xy;
+      vec2 axes=mat2(0.88,-0.48,0.48,0.88)*pAir;
+      float broad=airNoise(axes/vec2(4900,2800)+vec2(${SHOWER_PHASE})).a;
+      vec4 cell=airNoise(mat2(1,-0.38,0.38,1)*axes/vec2(2100,1460));
+      float wet=smoothstep(0.46,0.64,0.62*broad+0.38*cell.r);
+      float streak=airNoise(vec2(axes.x/1200.0+cell.g,axes.y/240.0+cell.b)).g;
+      streak=mix(streak,0.5,smoothstep(110.0,480.0,footprint));
       light = mix(0.10 + 0.71*streak, 0.85, smoothstep(3000.0,12500.0,range));
       light *= 1.0 - 0.23*smoothstep(220.0,wxDeck.x+wxShape.z,p.y);
-      return wxRainSigma * rain.r * (1.0 - smoothstep(4500.0, 16000.0, range));
+      return wxRainSigma * wet * (1.0 - smoothstep(4500.0, 16000.0, range));
     #endif
   }
   void traceLow(vec3 d, out vec4 nearDepths, out vec4 farDepths) {
@@ -163,7 +162,8 @@ const LOW_TRACE = /* glsl */ `
           if (begin>=end || tau>12.0) break;
           float ds = min(spacing,end-begin), t = begin+0.5*ds;
           float light;
-          float extinction = lowDensity(cameraPosition+d*t,t,abs(d.y)*ds*0.5,light)*ds;
+          float footprint=max(t*wxPixelAngle,ds*length(d.xz));
+          float extinction = lowDensity(cameraPosition+d*t,t,abs(d.y)*ds*0.5+t*wxPixelAngle*0.35,footprint,light)*ds;
           lowLight += exp(-tau)*(1.0-exp(-extinction))*light;
           tau += extinction;
         }
@@ -177,128 +177,12 @@ const LOW_TRACE = /* glsl */ `
   }
 `;
 
-const SHAPES = /* glsl */ `
-#ifdef WX_CUMULUS
-float wxRandom(ivec2 cell, uint salt) {
-  uint n = uint(cell.x) * 1597334677u ^ uint(cell.y) * 3812015801u ^ salt;
-  n = (n ^ (n >> 16u)) * 2246822519u;
-  return float(n >> 8u) / 16777216.0;
-}
-
-uniform highp sampler3D wxHull;
-const vec3 hullLo = vec3(-1.4,-0.28,-1.4);
-const vec3 hullSpan = vec3(2.8,1.64,2.8);
-const float cellSize = ${f1(CUMULUS_CELL)};
-
-struct CumulusCell {
-  vec3 centre;
-  vec3 size;
-  mat2 rotation;
-};
-CumulusCell cumulusCell(ivec2 cell) {
-  float a = wxRandom(cell,19u), b = wxRandom(cell,71u), c = wxRandom(cell,103u);
-  vec2 centre = (vec2(cell)+0.5)*cellSize + (vec2(b,c)-0.5)*430.0 - wxDrift;
-  float angle = a*6.283185, cs = cos(angle), sn = sin(angle);
-  float width = 450.0+b*510.0;
-  return CumulusCell(vec3(centre.x,960.0+100.0*a,centre.y),
-    vec3(width,290.0+c*c*640.0,width),mat2(cs,sn,-sn,cs));
-}
-vec3 rotateCell(CumulusCell cell, vec3 v) {
-  vec2 rotated = cell.rotation*v.xz;
-  return vec3(rotated.x,v.y,rotated.y);
-}
-float cumulusSample(CumulusCell cell, vec3 local, float footprint, out vec3 normal) {
-  vec3 uv = (local-hullLo)/hullSpan;
-  vec4 hull = textureLod(wxHull,uv,0.0);
-  float base = local.y*cell.size.y;
-  vec2 horizontal = transpose(cell.rotation)*(local.xz*cell.size.xz);
-  float detail = sin(horizontal.x*0.016+horizontal.y*0.008)*sin(base*0.019-horizontal.y*0.012);
-  float folds = cos(horizontal.y*0.027+base*0.014)*sin(horizontal.x*0.022-base*0.018);
-  float fine = 1.0-smoothstep(15.0,95.0,footprint);
-  float sd = (hull.r-0.5)*1.4*min(cell.size.x,cell.size.y) + fine*(29.0*detail+12.0*folds);
-  float bottom = -base + 9.0*detail*fine;
-  normal = sd>bottom ? normalize((hull.gba*2.0-1.0)/cell.size) : vec3(0,-1,0);
-  return max(sd,bottom);
-}
-#endif
-`;
-
 const CLOUD_TRACE = /* glsl */ `
   // RGB is premultiplied radiance. Distances bound the approximation for
   // foreground geometry that ends partway through a sampled cloud.
   vec4 cloud = vec4(0.0);
   float entry = 300000.0;
   float meanDepth = 300000.0;
-#ifdef WX_CUMULUS
-void traceFair(vec3 d, float limit) {
-  float a = (910.0-cameraPosition.y)/d.y, b = (2090.0-cameraPosition.y)/d.y;
-  float start = max(0.0,min(a,b)), end = min(min(limit,64000.0),max(a,b));
-  if (start>=end) return;
-  vec3 startPoint = cameraPosition+d*start;
-  vec2 q = startPoint.xz+wxDrift;
-  ivec2 stride = ivec2(sign(d.xz));
-  ivec2 index = ivec2(floor(q/cellSize));
-  vec2 boundary = (vec2(index)+step(vec2(0),d.xz))*cellSize;
-  vec2 inv = 1.0/max(abs(d.xz),vec2(1e-9));
-  vec2 crossing = start+abs(boundary-q)*inv;
-  if (stride.x==0) crossing.x=1e20;
-  if (stride.y==0) crossing.y=1e20;
-  float t = start, T = 1.0, moment = 0.0;
-  vec3 scatter = vec3(0);
-  // Walk actual cell boundaries. Empty foreground can never use up a
-  // detail-step budget and leave distant clouds half drawn.
-  for (int i=0; i<42; i++) {
-    float next = min(end,min(crossing.x,crossing.y));
-    CumulusCell cell = cumulusCell(index);
-    vec3 localOrigin = rotateCell(cell,cameraPosition-cell.centre)/cell.size;
-    vec3 v = rotateCell(cell,d)/cell.size;
-    vec3 reciprocal = mix(vec3(-1),vec3(1),greaterThanEqual(v,vec3(0)))/max(abs(v),vec3(1e-12));
-    vec3 ta = (hullLo-localOrigin)*reciprocal, tb = (hullLo+hullSpan-localOrigin)*reciprocal;
-    vec3 nearT = min(ta,tb), farT = max(ta,tb);
-    float lo = max(t,max(nearT.x,max(nearT.y,nearT.z)));
-    float hi = min(next,min(farT.x,min(farT.y,farT.z)));
-    if (hi>lo) {
-      vec3 sun = rotateCell(cell,wxSunDir);
-      float anchor = dot(cell.centre-cameraPosition,d);
-      float footprint = max(0.0,anchor)*wxPixelAngle;
-      float ds = max((hi-lo)/48.0,38.0+footprint*0.60);
-      // Quadrature planes travel with the cloud. Integrate partial cells at
-      // both ends so entering a cloud or changing view never pops a sample.
-      float s = lo, plane = anchor+(floor((lo-anchor)/ds)+1.0)*ds;
-      for (int j=0; j<50; j++) {
-        float stop = min(hi,plane), mid = (s+stop)*0.5;
-        vec3 n;
-        float sd = cumulusSample(cell,localOrigin+v*mid,footprint,n);
-        float blur = min(90.0,footprint*0.35);
-        float rho = 1.0-smoothstep(-45.0-blur,32.0+blur,sd);
-        float absorb = 1.0-exp(-rho*(stop-s)*wxDeck.w);
-        if (absorb>0.0) {
-          float upper = smoothstep(980.0,1540.0,cameraPosition.y+d.y*mid);
-          float direct = clamp(0.38+0.69*dot(n,sun),0.0,1.0);
-          float rim = pow(max(dot(d,wxSunDir),0.0),7.0)*(1.0-rho);
-          vec3 light = mix(wxShade*0.90,wxLit,clamp(0.14+0.55*direct+0.22*upper+0.22*rim,0.0,1.0));
-          float hazeEnd = min(wxFogFar,64000.0);
-          light = mix(light,wxFogColor,smoothstep(min(wxFogNear,0.65*hazeEnd),hazeEnd,mid));
-          entry = min(entry,s);
-          moment += T*absorb*mid;
-          scatter += T*absorb*light;
-          T *= 1.0-absorb;
-        }
-        if (stop>=hi || T<0.002) break;
-        s = stop; plane += ds;
-      }
-    }
-    if (next>=end || T<0.002) break;
-    bvec2 advance = lessThanEqual(crossing,crossing.yx);
-    if (advance.x) { index.x+=stride.x; crossing.x+=cellSize*inv.x; }
-    if (advance.y) { index.y+=stride.y; crossing.y+=cellSize*inv.y; }
-    t = next;
-  }
-  cloud = vec4(scatter, 1.0-T);
-  if (cloud.a > 0.0001) meanDepth = moment/cloud.a;
-}
-#endif
-
 void traceDeck(vec3 d, float limit) {
     vec3 ori = cameraPosition;
     // the stretch of this ray between the lowest base and the highest top
@@ -317,14 +201,14 @@ void traceDeck(vec3 d, float limit) {
       // depths inside the guaranteed core, transmission is below one part in 2900.
       if (back-front > 8.0/wxDeck.w) tEnd = min(tEnd,front+8.0/wxDeck.w);
     #else
-      tEnd = min(tEnd,wxFogFar);
+      tEnd = min(tEnd, max(wxFogFar,85000.0));
       if (tEnd<=t0) return;
     #endif
 
     // one pixel as a tangent, and how much longer than wide its footprint
     // on a level surface is (1.8 straight down … 20 at the horizon)
     float pix = wxPixelAngle;
-    float foot1 = pix * (1.2 + 0.6 / (abs(d.y) + 0.03));
+    float foot1 = pix * (1.0 + 0.35 / (abs(d.y) + 0.09));
     float aoLo = wxDeck.y - wxShape.x;
     float aoK = 1.0 / wxShape.x;   // across the relief of the general top: towers are simply brightest
 
@@ -334,6 +218,9 @@ void traceDeck(vec3 d, float limit) {
     float sIll = 0.0;
     float sAo = 0.0;
     float sThick = 0.0;
+    #ifdef WX_CUMULUS
+      vec3 fairRadiance=vec3(0.0);
+    #endif
     // Treat top and base as two locally linear height fields. Clip each ray
     // interval against BOTH, then integrate its diffuse edges analytically.
     // A grazing ray can cross a whole layer between two clear endpoints.
@@ -374,9 +261,18 @@ void traceDeck(vec3 d, float limit) {
           light = mix(light,max(light,smoothstep(0.25,0.85,(y-base)/max(1.0,top-base))),
             0.45*(1.0-smoothstep(160.0,600.0,top-base)));
           sT += w*depth;
+          #ifdef WX_CUMULUS
+            // A near wisp and a cloud kilometres behind it receive their
+            // own light. Their mean distance can fall in a clear gap.
+            float direct=mix(ht,nextHeight,location);
+            float up=smoothstep(0.0,0.85,(y-base)/max(1.0,top-base));
+            vec3 lit=mix(wxShade*0.93,wxLit,clamp(0.17+0.47*light*direct+0.36*up,0.0,1.0));
+            fairRadiance+=w*mix(lit,wxFogColor,smoothstep(wxFogNear,wxFogFar,depth));
+          #else
           sIll += w*light;
           sAo += w*clamp((mix(ht,nextHeight,location)-aoLo)*aoK,0.0,1.0);
           sThick += w*under(top,base);
+          #endif
           if (tau>0.00001) entry = min(entry,mix(t,next,lo));
           T -= w;
         }
@@ -401,6 +297,11 @@ void traceDeck(vec3 d, float limit) {
     if (w < 0.0001) return;
 
     float tc = sT / w;
+    #ifdef WX_CUMULUS
+      cloud=vec4(fairRadiance,w);
+      meanDepth=tc;
+      return;
+    #endif
     float ill = sIll / w;
     // Diffuse skylight below a deck averages over the surrounding cloud.
     // Fine scud still shapes the extinction, but its individual crests
@@ -408,7 +309,8 @@ void traceDeck(vec3 d, float limit) {
     vec3 q = ori + d*tc;
     float foot = tc*foot1;
     float surfaceLod = clamp(log2(max(foot,1.0)/TEXEL),0.0,8.0), h0;
-    surf(q.xz,max(surfaceLod,3.6),smoothstep(0.5,1.0,tc/wxFlat),yt,yb,h0);
+    surf(q.xz,max(surfaceLod,4.7),smoothstep(0.5,1.0,tc/wxFlat),yt,yb,h0);
+    float neighbourhood = h0;
     vec3 col = wxShade * (1.08 - 0.10*sThick/w - 0.24*under(yt,yb));
     if (ill > 0.02) {
       // the lit top: bright domes over dimmer valleys, modelled by the sun.
@@ -423,6 +325,16 @@ void traceDeck(vec3 d, float limit) {
       float rim = pow(max(dot(d, wxSunDir), 0.0), 8.0) * (1.0 - w) * 0.32;
       float lam = clamp(dot(n, wxSunDir) * 0.85 + 0.3, 0.0, 1.0);
       vec3 top = wxLit * (0.82 + 0.18 * sAo / w) * (0.60 + 0.40 * lam + rim);
+      #ifdef WX_RAIN
+        // Sky is obscured in a hollow. Compare its height with the local
+        // cloud mass and the ridge toward the light, in metres.
+        float ridge, sunRange = max(420.0,2.0*foot);
+        vec2 sunward=wxSunDir.xz/max(0.01,length(wxSunDir.xz));
+        surf(q.xz+sunward*sunRange,max(surfaceLod,2.0),0.0,yt,yb,ridge);
+        float hollow=smoothstep(12.0,200.0,max(neighbourhood-h0,(ridge-h0)*0.70));
+        float valley=clamp((wxDeck.y-h0)/wxShape.x,0.0,1.0);
+        top=wxLit*(0.68+0.34*lam)*(1.0-0.24*valley-0.24*hollow);
+      #endif
       col = mix(col, top, ill);
     }
     col = mix(col, wxFogColor, smoothstep(wxFogNear, wxFogFar, tc));
@@ -430,37 +342,85 @@ void traceDeck(vec3 d, float limit) {
     cloud = vec4(col*w, w);
     meanDepth = tc;
   }
+
+  #ifdef WX_PATCHY
+  void tracePatchy(vec3 d) {
+    float centre = 0.5*(wxDeck.x+wxDeck.y);
+    float height = cameraPosition.y-centre;
+    float high = smoothstep(wxDeck.y+wxShape.y,wxDeck.y+wxShape.y+650.0,cameraPosition.y);
+    if (high<=0.0 || d.y>=0.0) {
+      traceDeck(d,300000.0); return;
+    }
+    // At cruise the distant layer is curved. This stable form of the
+    // ray/shell intersection also remains finite at the tangent.
+    float dip = sqrt(2.0*height/6371000.0);
+    float tangent = -d.y-dip;
+    float spread = max(wxPixelAngle, (wxDeck.y-wxDeck.x)/(6371000.0*dip));
+    float horizon = smoothstep(-spread,spread,tangent);
+    float dist = 2.0*height / (-d.y+sqrt(max(0.0,d.y*d.y-dip*dip)));
+    float footprint = dist*wxPixelAngle;
+    float slant = max(0.07, sqrt(max(0.0,d.y*d.y-dip*dip)));
+    float blend = high*max(smoothstep(150.0,600.0,footprint/sqrt(slant)),smoothstep(51000.0,80000.0,dist));
+    if (blend<1.0) traceDeck(d,300000.0);
+    if (blend<=0.0) return;
+    if (horizon<=0.0) { cloud*=1.0-blend; return; }
+    // Mip alpha is the area actually occupied by cloud. A subpixel cloud
+    // contributes its share even after its individual silhouette disappears.
+    // Three footprints along the slant path preserve regional clearings.
+    vec2 centreXZ = cameraPosition.xz+wxDrift+d.xz*dist;
+    float extent = (wxDeck.y-wxDeck.x)*0.5/slant;
+    float lod = clamp(log2(max(max(footprint,0.48*extent),TEXEL)/TEXEL),0.0,9.0);
+    float coverage=0.0;
+    for (int i=-1;i<=1;i++) {
+      vec2 p=centreXZ+float(i)*extent*d.xz;
+      coverage+=textureLod(wxField,weatherDomain(p).xy*INV_TILE,lod).a/3.0;
+    }
+    float alpha=(1.0-pow(max(0.0,1.0-coverage),1.0+extent/540.0))*horizon;
+    vec3 tint=mix(wxFogColor,wxLit*(0.78+0.14*coverage),exp(-dist/94000.0));
+    float local = (1.0-blend)*cloud.a, distant = blend*alpha;
+    cloud = vec4((1.0-blend)*cloud.rgb+distant*tint,local+distant);
+    if (cloud.a>0.0001) {
+      // Scene depth is in the simulator's flat tangent space, including the
+      // analytic water sheet. Compare both surfaces in those coordinates.
+      float sceneDistance = height/(-d.y);
+      entry=(local*entry+distant*max(0.0,sceneDistance-extent))/cloud.a;
+      meanDepth=(local*meanDepth+distant*sceneDistance)/cloud.a;
+    }
+  }
+  #endif
 `;
 
 /** The three fields as one half-float RGBA texture with its own (box) mips. */
-function fieldTexture(f: CloudFields): THREE.DataTexture {
+function fieldTexture(f: CloudFields, deck: CloudDeck, sun: THREE.Vector3): THREE.DataTexture {
   const half = THREE.DataUtils.toHalfFloat;
   let n = FIELD_N;
-  let level = new Float32Array(n * n * 3);
+  let level = new Float32Array(n * n * 4);
   for (let i = 0; i < n * n; i++) {
-    level[i * 3] = f.cover[i];
-    level[i * 3 + 1] = f.lump[i];
-    level[i * 3 + 2] = f.tower[i];
+    level[i * 4] = f.cover[i];
+    level[i * 4 + 1] = f.lump[i];
+    level[i * 4 + 2] = f.tower[i];
+    if (deck.cumulus) {
+      const x=i%n, z=Math.floor(i/n), mask=n-1;
+      const dx=1000*(f.lump[z*n+((x-1)&mask)]-f.lump[z*n+((x+1)&mask)]);
+      const dz=1000*(f.lump[((z-1)&mask)*n+x]-f.lump[((z+1)&mask)*n+x]);
+      const dy=2*FIELD_TILE/n;
+      level[i*4+2]=THREE.MathUtils.clamp(0.32+0.76*(sun.x*dx+sun.y*dy+sun.z*dz)/Math.hypot(dx,dy,dz),0,1);
+    }
+    level[i * 4 + 3] = deck.cumulus ? THREE.MathUtils.smoothstep(f.lump[i]-f.cover[i],0,0.09) :
+      THREE.MathUtils.smoothstep(f.cover[i],1-deck.cover-COVER_EDGE,1-deck.cover+COVER_EDGE);
   }
   const mips: { data: Uint16Array; width: number; height: number }[] = [];
-  const one = half(1);
   for (;;) {
-    const px = new Uint16Array(n * n * 4);
-    for (let i = 0; i < n * n; i++) {
-      px[i * 4] = half(level[i * 3]);
-      px[i * 4 + 1] = half(level[i * 3 + 1]);
-      px[i * 4 + 2] = half(level[i * 3 + 2]);
-      px[i * 4 + 3] = one;
-    }
+    const px = Uint16Array.from(level,half);
     mips.push({ data: px, width: n, height: n });
     if (n === 1) break;
     const m = n >> 1;
-    const next = new Float32Array(m * m * 3);
+    const next = new Float32Array(m * m * 4);
     for (let y = 0; y < m; y++) {
       for (let x = 0; x < m; x++) {
-        for (let c = 0; c < 3; c++) {
-          const i = (y * 2 * n + x * 2) * 3 + c;
-          next[(y * m + x) * 3 + c] = 0.25 * (level[i] + level[i + 3] + level[i + n * 3] + level[i + n * 3 + 3]);
+        for (let c = 0; c < 4; c++) {
+          const i = (y * 2 * n + x * 2) * 4 + c;
+          next[(y * m + x) * 4 + c] = 0.25 * (level[i] + level[i + 4] + level[i + n * 4] + level[i + n * 4 + 4]);
         }
       }
     }
@@ -503,6 +463,7 @@ const DEPTH_CODEC = /* glsl */ `
 `;
 const PASS_FRAGMENT = /* glsl */ `
   in vec3 direction;
+  uniform float wxFloatWeather;
   #ifndef WX_FOG
     layout(location=0) out vec4 radiance;
     layout(location=1) out vec4 depths;
@@ -518,8 +479,8 @@ const PASS_FRAGMENT = /* glsl */ `
   void main() {
     vec3 d = normalize(direction);
     if (abs(d.y)<1e-5) d.y = d.y<0.0 ? -1e-5 : 1e-5;
-    #ifdef WX_CUMULUS
-      traceFair(d, wxFogFar);
+    #ifdef WX_PATCHY
+      tracePatchy(d);
     #elif !defined(WX_FOG)
       traceDeck(d, 300000.0);
     #endif
@@ -533,7 +494,7 @@ const PASS_FRAGMENT = /* glsl */ `
       radiance = cloud;
       // Filter hit depths with the same coverage as the radiance. An empty
       // neighbour supplies zero weight when a foreground surface meets an edge.
-      float weight = floor(cloud.a*255.0+0.5)/255.0;
+      float weight = mix(floor(cloud.a*255.0+0.5)/255.0,cloud.a,wxFloatWeather);
       float path = max(meanDepth-entry,0.0);
       #ifdef WX_RAIN
         depths = vec4(encodeDistance(entry,weight),weight*log2(1.0+path)/19.0,lowLight);
@@ -549,17 +510,9 @@ const SHADOW_FRAGMENT = /* glsl */ `
   out vec4 result;
   void main() {
     vec2 p = wxShadowCentre + plane * 8000.0 - wxDrift;
-    #ifdef WX_CUMULUS
-      CumulusCell cell = cumulusCell(ivec2(floor((p+wxDrift)/cellSize)));
-      vec3 local = rotateCell(cell,vec3(p.x,1160.0,p.y)-cell.centre)/cell.size;
-      vec3 normal;
-      float sd = cumulusSample(cell,local,0.0,normal);
-      float shade = 1.0 - smoothstep(-65.0,130.0,sd);
-    #else
-      float yt,yb,ht;
-      surf(p,1.5,0.0,yt,yb,ht);
-      float shade = smoothstep(0.0,330.0,yt-yb);
-    #endif
+    float yt,yb,ht;
+    surf(p,1.5,0.0,yt,yb,ht);
+    float shade = smoothstep(0.0,330.0,yt-yb);
     result = vec4(shade);
   }
 `;
@@ -597,7 +550,7 @@ const COMPOSITE = /* glsl */ `
   vec3 weatherAlongRay(vec3 source, vec3 ray, float lamp, bool surface) {
     float distance = length(ray);
     vec3 d = ray / max(distance,0.0001);
-    vec2 uv = weatherUV(d);
+    WeatherFilter filterWeights = weatherFilter(weatherUV(d));
     float dy = abs(d.y)<1e-5 ? (d.y<0.0 ? -1e-5 : 1e-5) : d.y;
     float lampScale = mix(1.0,0.72,lamp);
     #ifdef WX_PATCHY
@@ -614,21 +567,21 @@ const COMPOSITE = /* glsl */ `
       }
     #endif
     #if defined(WX_FOG) || defined(WX_RAIN)
-      vec4 nearDepths = texture2D(wxLowNear,uv), farDepths = texture2D(wxLowFar,uv);
+      vec4 nearDepths = weatherSample(wxLowNear,filterWeights), farDepths = weatherSample(wxLowFar,filterWeights);
       vec2 span = lowSegment(cameraPosition.y,dy);
       float lowTau = opticalDepth(nearDepths,farDepths,span,distance)*lampScale;
       #ifdef WX_FOG
         float sunward = pow(max(dot(d,wxSunDir),0.0),6.0);
-        vec3 mist = mix(wxShade,wxLit,clamp(texture2D(wxFogLighting,uv).r+0.2*sunward,0.0,1.0));
+        vec3 mist = mix(wxShade,wxLit,clamp(weatherSample(wxFogLighting,filterWeights).r+0.2*sunward,0.0,1.0));
         return wxMix(mist,source,exp(-lowTau));
       #else
-        vec4 depths = texture2D(wxDepths,uv);
+        vec4 depths = weatherSample(wxDepths,filterWeights);
         vec3 shower = mix(wxShade*vec3(0.48,0.54,0.64), mix(wxFogColor,wxLit,0.35), depths.a);
         float rainInFront = lowTau;
       #endif
     #endif
     #ifndef WX_FOG
-      vec4 cloud = texture2D(wxCloud,uv);
+      vec4 cloud = weatherSample(wxCloud,filterWeights);
       if (cloud.a>0.001) {
         float opacity = cloud.a;
         #ifdef WX_RAIN
@@ -640,7 +593,7 @@ const COMPOSITE = /* glsl */ `
         #endif
         if (surface || lamp>0.0) {
           #ifndef WX_RAIN
-            vec4 depths = texture2D(wxDepths,uv);
+            vec4 depths = weatherSample(wxDepths,filterWeights);
             float front = decodeDistance(depths.rg,cloud.a);
           #endif
           #ifdef WX_RAIN
@@ -663,46 +616,12 @@ const COMPOSITE = /* glsl */ `
   }
 `;
 
-function showerTexture(): THREE.DataTexture {
-  const n = 512, data = new Uint8Array(n*n*2);
-  for (let z=0; z<n; z++) for (let x=0; x<n; x++) {
-    const u = (x+0.5)/n, v = (z+0.5)/n, i = (z*n+x)*2;
-    data[i] = Math.round(255*rainFootprint(u*SHOWER_TILE,v*SHOWER_TILE));
-    const a = u*2*Math.PI, b = v*2*Math.PI;
-    const warp = Math.sin(3*a+4*b) + 0.6*Math.cos(2*a-8*b);
-    const streak = 0.5 + 0.30*Math.sin(28*a+7*b+2.4*warp) + 0.20*Math.cos(87*a+17*b+5*warp);
-    data[i+1] = Math.round(255*streak);
-  }
-  const tex = new THREE.DataTexture(data,n,n,THREE.RGFormat);
+function airTexture(): THREE.DataTexture {
+  const tex = new THREE.DataTexture(airBytes,AIR_SIZE,AIR_SIZE,THREE.RGBAFormat);
   tex.minFilter = tex.magFilter = THREE.LinearFilter;
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
   tex.needsUpdate = true;
   return tex;
-}
-
-// The six lobes and their lighting normals are identical in each cloud's unit
-// frame. Trilinear interpolation needs one small RGBA8 read per density sample.
-function cumulusTexture(): THREE.Data3DTexture {
-  const n = 48, values = new Float32Array(n**3), data = new Uint8Array(n**3*4);
-  const at = (x: number,y: number,z: number) => (z*n+y)*n+x;
-  for (let z=0; z<n; z++) for (let y=0; y<n; y++) for (let x=0; x<n; x++)
-    values[at(x,y,z)] = cumulusHull(-1.4+2.8*(x+0.5)/n,-0.28+1.64*(y+0.5)/n,-1.4+2.8*(z+0.5)/n);
-  for (let z=0; z<n; z++) for (let y=0; y<n; y++) for (let x=0; x<n; x++) {
-    const i = at(x,y,z);
-    const gx = (values[at(Math.min(n-1,x+1),y,z)]-values[at(Math.max(0,x-1),y,z)])/2.8;
-    const gy = (values[at(x,Math.min(n-1,y+1),z)]-values[at(x,Math.max(0,y-1),z)])/1.64;
-    const gz = (values[at(x,y,Math.min(n-1,z+1))]-values[at(x,y,Math.max(0,z-1))])/2.8;
-    const len = Math.max(1e-8,Math.hypot(gx,gy,gz));
-    data[4*i] = Math.round(255*THREE.MathUtils.clamp(0.5+values[i]/1.4,0,1));
-    data[4*i+1] = Math.round(127.5*(1+gx/len));
-    data[4*i+2] = Math.round(127.5*(1+gy/len));
-    data[4*i+3] = Math.round(127.5*(1+gz/len));
-  }
-  const texture = new THREE.Data3DTexture(data,n,n,n);
-  texture.format = THREE.RGBAFormat;
-  texture.minFilter = texture.magFilter = THREE.LinearFilter;
-  texture.needsUpdate = true;
-  return texture;
 }
 
 export class CloudDeckView {
@@ -719,6 +638,7 @@ export class CloudDeckView {
   private readonly passScene = new THREE.Scene();
   private readonly flags: string;
   private fieldTarget?: THREE.WebGLRenderTarget;
+  private restoreDither?: boolean;
   private atlas?: WeatherAtlas;
   private viewport = new THREE.Vector4();
   private viewRays = new THREE.Matrix3();
@@ -739,7 +659,7 @@ export class CloudDeckView {
     const deck = wx.deck;
     this.flags = [wx.id === 'fog' && '#define WX_FOG', wx.rain && '#define WX_RAIN',
       deck && deck.cover < 0.99 && '#define WX_PATCHY', deck?.cumulus && '#define WX_CUMULUS'].filter(Boolean).join('\n') + '\n';
-    this.fields = deck && !deck.cumulus && wx.id !== 'fog' ? makeCloudFields() : null;
+    this.fields = deck?.cumulus ? makeCumulusFields() : deck && wx.id !== 'fog' ? makeCloudFields() : null;
     if (!deck) return;
     if (wx.id === 'fog') {
       this.gridTexture = new THREE.DataTexture(this.gridData, this.gridSize, this.gridSize, THREE.RedFormat);
@@ -747,8 +667,8 @@ export class CloudDeckView {
       this.gridTexture.unpackAlignment = 1;
     }
     this.uniforms = {
-      wxField: { value: this.fields ? fieldTexture(this.fields) : null },
-      wxHull: { value: deck.cumulus ? cumulusTexture() : null },
+      wxField: { value: this.fields ? fieldTexture(this.fields, deck, sunDir) : null },
+      wxAir: { value: airTexture() },
       wxDrift: { value: this.drift },
       wxDeck: { value: new THREE.Vector4(deck.base, deck.top, deck.cover, VIS_EXTINCTION / wx.cloudVis) },
       wxShape: { value: new THREE.Vector4(deck.relief, deck.towers, deck.ragged, deck.soft) },
@@ -762,9 +682,9 @@ export class CloudDeckView {
       wxBudget: { value: 64 },
       wxRainSigma: { value: VIS_EXTINCTION / wx.vis }, wxPixelAngle: { value: 0.002 },
       wxGrid: { value: new THREE.Vector4(0, 0, this.gridSize, 0) }, wxTerrain: { value: this.gridTexture },
-      wxShower: { value: wx.rain ? showerTexture() : null }, wxFallShear: { value: this.fallShear },
+      wxFallShear: { value: this.fallShear },
       wxFaceSize: { value: this.faceSize }, wxShadowCentre: { value: this.shadowCentre },
-      wxViewRays: { value: this.viewRays },
+      wxViewRays: { value: this.viewRays }, wxFloatWeather: { value: 0 },
     };
     const targetOptions = { depthBuffer:false, minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter };
     this.fieldTarget = new THREE.WebGLRenderTarget(1, 1, { ...targetOptions, count: wx.rain ? 4 : wx.id==='fog' ? 3 : 2 });
@@ -779,7 +699,7 @@ export class CloudDeckView {
     }
     const material = (code: string) => new THREE.ShaderMaterial({
       uniforms:this.uniforms, glslVersion:THREE.GLSL3, vertexShader:PASS_VERTEX,
-      fragmentShader:this.flags + FIELD_GLSL + SHAPES + code,
+      fragmentShader:this.flags + FIELD_GLSL + code,
       depthTest:false, depthWrite:false, blending:THREE.NoBlending, toneMapped:false,
     });
     this.atlas = new WeatherAtlas();
@@ -837,7 +757,6 @@ export class CloudDeckView {
 
   densityAt(x: number, y: number, z: number): number {
     if (this.wx.id === 'fog') return fogDensity(x + this.drift.x, y, z + this.drift.y, moistureAt(x, z, this.groundByte));
-    if (this.wx.deck?.cumulus) return 1 - THREE.MathUtils.smoothstep(cumulusDistance(x + this.drift.x, y, z + this.drift.y), -45, 32);
     return this.fields ? deckDensity(this.wx.deck, this.fields, x + this.drift.x, y, z + this.drift.y) : 0;
   }
 
@@ -857,13 +776,8 @@ export class CloudDeckView {
     const deck = this.wx.deck;
     if (!deck) return 'CLEAR';
     const surfaces = this.fields && deckSurfaces(deck, this.fields, x + this.drift.x, z + this.drift.y);
-    let ceiling = surfaces && surfaces.yt > surfaces.yb
+    const ceiling = surfaces && surfaces.yt > surfaces.yb
       ? Math.max(0, Math.round((surfaces.yb - elev) * 3.28084 / 100) * 100) : null;
-    if (deck.cumulus) {
-      for (let y = Math.max(elev, 920); y < 2090; y += 20) {
-        if (this.densityAt(x, y, z) > 0.1) { ceiling = Math.round((y - elev) * 3.28084 / 100) * 100; break; }
-      }
-    }
     // Horizontal meteorological range along the runway. A report can see
     // a bank beyond the threshold even when the observer stands in a gap.
     let tau = 0, distance = 0;
@@ -895,7 +809,15 @@ export class CloudDeckView {
 
   prepare(renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera): void {
     if (!this.fieldTarget || !this.atlas) return;
-    const stride = this.faceSize+2;
+    const gl = renderer.getContext();
+    if (this.restoreDither === undefined) {
+      this.restoreDither = gl.isEnabled(gl.DITHER);
+      if (renderer.extensions.has('EXT_color_buffer_float')) {
+        for (const tex of this.fieldTarget.textures) tex.type = THREE.HalfFloatType;
+        this.uniforms.wxFloatWeather.value = 1;
+      }
+    }
+    const stride = this.faceSize+4;
     this.fieldTarget.setSize(3*stride,2*stride);
     camera.updateMatrixWorld();
     // A large triangle's interpolated position can wander by metres on the
@@ -913,6 +835,9 @@ export class CloudDeckView {
     this.atlas.select(camera,this.faceSize);
     this.uniforms.wxPixelAngle.value = 2/this.faceSize;
     const previous = renderer.getRenderTarget();
+    // These passes encode measurements. Display dithering here would become
+    // a fixed dot pattern once the atlas was magnified or decoded as depth.
+    if (this.restoreDither) gl.disable(gl.DITHER);
     if (this.shadowTarget && this.shadowScene) {
       const cx = 2000*Math.round((camera.position.x+this.drift.x)/2000);
       const cz = 2000*Math.round((camera.position.z+this.drift.y)/2000);
@@ -928,6 +853,7 @@ export class CloudDeckView {
     renderer.render(this.passScene,camera);
     renderer.autoClear = autoClear;
     renderer.setRenderTarget(previous);
+    if (this.restoreDither) gl.enable(gl.DITHER);
   }
 
   /** Bind once when a streamed object enters the scene, including future

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import {
   WEATHERS, weatherById, beneath, VIS_EXTINCTION, fogDensity, terrainMoisture, moistureAt,
-  cumulusDistance, rainFootprint, weatherOffset, sampleWind, windShelter,
+  makeCumulusFields, rainFootprint, weatherOffset, sampleWind, windShelter,
   makeCoverField, sampleField, coverAt, FIELD_N, FIELD_TILE,
   makeCloudFields, deckSurfaces, deckDensity,
 } from '../.test-build/world/weather.js';
@@ -38,16 +38,38 @@ import {
   assert.equal(fogDensity(0, 8, 0, low), 1);
   assert.equal(fogDensity(0, 250, 0, low), 0);
   let gaps = 0, cores = 0, tall = 0, showers = 0, dry = 0;
+  const fair = weatherById('fair').deck, fairFields = makeCumulusFields();
+  let covered=0;
+  for(let i=0;i<fairFields.cover.length;i++)
+    if(1000*(fairFields.lump[i]-fairFields.cover[i])>fair.soft) covered++;
+  assert.ok(Math.abs(covered/fairFields.cover.length-fair.cover)<0.04,'scattered cloud coverage');
   for (let i = 0; i < 4000; i++) {
     const x = i * 127.3, z = -i * 63.7;
     if (fogDensity(x, 8, z, ridge) < 0.01) gaps++;
-    if (cumulusDistance(x, 1160, z) < -45) cores++;
-    if (cumulusDistance(x, 1670, z) < -45) tall++;
+    if (deckDensity(fair,fairFields,x,1160,z)>0.95) cores++;
+    if (deckDensity(fair,fairFields,x,1670,z)>0.95) tall++;
     if (rainFootprint(x, z) > 0.9) showers++;
     if (rainFootprint(x, z) < 0.05) dry++;
   }
   assert.ok(gaps > 300 && cores > 120 && cores < 1800 && tall > 5 && tall < cores);
   assert.ok(showers > 250 && dry > 250);
+  // Scan both axes for the repetition that was visible at cruise altitude.
+  function correlation(sample,dx,dz) {
+    let n=0, sumA=0, sumB=0, squareA=0, squareB=0, product=0;
+    for(let z=-48000;z<48000;z+=430) for(let x=-48000;x<48000;x+=470) {
+      const a=sample(x,z), b=sample(x+dx,z+dz);
+      n++; sumA+=a; sumB+=b; squareA+=a*a; squareB+=b*b; product+=a*b;
+    }
+    return (n*product-sumA*sumB)/Math.sqrt((n*squareA-sumA*sumA)*(n*squareB-sumB*sumB));
+  }
+  const occupancy=(x,z)=>Number(deckDensity(fair,fairFields,x,1160,z)>0.3);
+  const fog=(x,z)=>fogDensity(x,8,z,low);
+  for(const [sample,lag] of [[occupancy,2350],[fog,5800],[fog,10000],[rainFootprint,40800]]) {
+    for(const [dx,dz] of [[lag,0],[0,lag]]) {
+      const value=correlation(sample,dx,dz);
+      assert.ok(Math.abs(value)<0.16,'weather repeats at '+[dx,dz]+', correlation '+value);
+    }
+  }
   assert.deepEqual(weatherOffset(1), weatherOffset(1));
   assert.notDeepEqual(weatherOffset(1), weatherOffset(2));
   assert.ok(Math.abs(Math.exp(-VIS_EXTINCTION) - 0.05) < 1e-9);

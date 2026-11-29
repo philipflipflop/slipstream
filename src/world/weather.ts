@@ -1,4 +1,5 @@
 import { clamp, smoothstep, makeRng } from '../core/math';
+import { fogBank, showerAt, weatherDomain } from './weatherPattern';
 
 /**
  * Weather presets and the cloud-layer maths. Pure — no three.js/DOM — so the
@@ -59,7 +60,7 @@ export const WEATHERS: WeatherPreset[] = [
   },
   {
     id: 'fair', name: 'Fair', desc: 'Scattered cumulus, a breeze',
-    deck: { base: 960, top: 1480, cover: 0.28, relief: 275, towers: 480, ragged: 35, soft: 75, lumpy: 0.56, cumulus: true },
+    deck: { base: 960, top: 1480, cover: 0.28, relief: 275, towers: 820, ragged: 35, soft: 65, lumpy: 0.56, cumulus: true },
     vis: Infinity, cloudVis: 300, rain: 0, wind: [3, 15], turb: 0.45, light: 1, grey: 0,
   },
   {
@@ -74,7 +75,7 @@ export const WEATHERS: WeatherPreset[] = [
   },
   {
     id: 'rain', name: 'Rain', desc: 'A low ceiling with moving showers, gusts and 4.5 km visibility in heavy rain',
-    deck: { base: 380, top: 2300, cover: 1, relief: 280, towers: 520, ragged: 310, soft: 110, lumpy: 0.13 },
+    deck: { base: 380, top: 2300, cover: 1, relief: 660, towers: 520, ragged: 310, soft: 110, lumpy: 0.17 },
     vis: 4500, cloudVis: 220, rain: 1, wind: [10, 24], turb: 0.8, light: 0.3, grey: 1,
   },
   {
@@ -239,18 +240,14 @@ export function coverAt(data: Float32Array, x: number, z: number, cover: number)
  * texture (R, G, B) and evaluates the SAME formula per pixel (clouds.ts —
  * keep the two in step): what you see is what the aircraft flies through.
  *
- * The fields are 26 km tiles, and from above you can see dozens of tiles at
- * once — the same accumulations came round again and again (playtest). So
- * nothing reads them on a plain grid: every lookup goes through a slow
- * WARP (sines of incommensurate wavelength: each tile is displaced and
- * stretched differently), the small lumps are read ROTATED, and the regional
- * character — how much relief, whether there are towers — is not a tile at
- * all but a quasi-periodic function that never repeats.
+ * The source fields span 26 km. Two differently oriented regional noise
+ * scales displace them and control tower development. The small lumps and
+ * scud also have their own rotation and wavelength.
  */
 export interface CloudFields {
-  /** coverage (equalised) — and, at the detail scale, the scud */
+  /** Coverage and scud in layer clouds, lower envelope in Fair. */
   cover: Float32Array;
-  /** billows: the lumps of the top, at two scales */
+  /** Billow field in layer clouds, upper envelope in Fair. */
   lump: Float32Array;
   /** where the embedded cumulus stands */
   tower: Float32Array;
@@ -260,18 +257,6 @@ export function makeCloudFields(): CloudFields {
   return { cover: makeCoverField(), lump: noiseField(19, true), tower: noiseField(31, false) };
 }
 
-const TAU = Math.PI * 2;
-/** the warp: [amplitude m, wavenumber 1/m, phase] × 4 (two per axis) */
-export const WARP = [
-  [1800, TAU / 43000, 1.3], [520, TAU / 17300, 0.4],
-  [1500, TAU / 61000, 0.7], [520, TAU / 23900, 2.2],
-] as const;
-/** regional character: [amplitude, kx, kz, phase] × 3 — wavelengths 31, 19 and 11 km */
-export const REGION = [
-  [0.24, (TAU / 31000) * 0.857, (TAU / 31000) * 0.515, 0.5],
-  [0.17, (TAU / 19000) * 0.573, (TAU / 19000) * -0.819, 2.1],
-  [0.12, (TAU / 11000) * 0.287, (TAU / 11000) * 0.958, 4.0],
-] as const;
 /** second lookup: small lumps and scud (cells 55–900 m), turned 34° */
 export const DETAIL_SCALE = 7.3;
 export const DETAIL_OFF: [number, number] = [0.21, 0.67];
@@ -283,27 +268,25 @@ export const MEAN_BASE = 0.475;
 /** sunlight reaches about this far down into the top, m */
 export const CLOUD_ABSORB = 260;
 
-/** 0..1: smooth swells where it is low, lumps and towers where it is high. */
-export function regionAt(x: number, z: number): number {
-  let r = 0.5;
-  for (const [a, kx, kz, ph] of REGION) r += a * Math.sin(x * kx + z * kz + ph);
-  return Math.min(Math.max(r, 0), 1);
-}
-
 export interface DeckSurfaces {
   /** top and base of the cloud at this point (top < base: no cloud here) */
   yt: number;
   yb: number;
 }
 
+const domain = {x:0,z:0,region:0};
 const _surf: DeckSurfaces = { yt: 0, yb: 0 };
 
 /** Top and base of the layer at world (x, z). */
 export function deckSurfaces(deck: CloudDeck, f: CloudFields, x: number, z: number, out: DeckSurfaces = _surf): DeckSurfaces {
   const T = FIELD_TILE;
-  const reg = regionAt(x, z);
-  const wx = x + WARP[0][0] * Math.sin(z * WARP[0][1] + WARP[0][2]) + WARP[1][0] * Math.sin((x + z) * WARP[1][1] + WARP[1][2]);
-  const wz = z + WARP[2][0] * Math.sin(x * WARP[2][1] + WARP[2][2]) + WARP[3][0] * Math.sin((x - z) * WARP[3][1] + WARP[3][2]);
+  const {x:wx,z:wz,region:reg} = weatherDomain(x,z,domain);
+  if (deck.cumulus) {
+    const strength = 0.65+0.55*reg;
+    out.yt = FAIR_MID + 1000*sampleField(f.lump,wx,wz)*strength;
+    out.yb = FAIR_MID + 1000*sampleField(f.cover,wx,wz);
+    return out;
+  }
   const big = sampleField(f.lump, wx, wz);
   const tow = sampleField(f.tower, wx, wz);
   const dx = (wx * DETAIL_COS - wz * DETAIL_SIN) * DETAIL_SCALE + DETAIL_OFF[0] * T;
@@ -312,7 +295,8 @@ export function deckSurfaces(deck: CloudDeck, f: CloudFields, x: number, z: numb
   const scud = sampleField(f.cover, dx, dz);
   const h = big + (det - big) * deck.lumpy;
   const tw = smoothstep(0.62, 0.97, tow) * smoothstep(0.35, 0.65, reg) * (0.7 + 0.3 * big);
-  let yt = deck.top - deck.relief * (0.4 + 0.6 * reg) * (1 - h) + deck.towers * tw;
+  const relief = deck.cover >= 0.99 ? 0.72 + 0.28*reg : 0.4 + 0.6*reg;
+  let yt = deck.top - deck.relief * relief * (1 - h) + deck.towers * tw;
   let yb = deck.base + deck.ragged * smoothstep(0.25, 0.8, scud);
   if (deck.cover < 0.99) {
     const th = 1 - deck.cover;
@@ -339,57 +323,47 @@ export function deckDensity(deck: CloudDeck | null, f: CloudFields, x: number, y
   return smoothstep(0, deck.soft, Math.min(s.yt - y, y - s.yb));
 }
 
-// A cumulus cell contains a cluster of overlapping ellipsoids above a common
-// condensation level. Offsets and radii are fractions of the cell's envelope.
-export const CUMULUS_CELL = 2350;
-export const CUMULUS_LOBES = [
-  [-0.02, 0.28, 0.00, 0.94, 0.42, 0.72],
-  [-0.46, 0.37, 0.06, 0.49, 0.34, 0.50],
-  [0.38, 0.43, -0.03, 0.52, 0.41, 0.51],
-  [-0.16, 0.65, -0.08, 0.46, 0.40, 0.48],
-  [0.15, 0.68, 0.18, 0.35, 0.28, 0.37],
-  [-0.22, 0.40, 0.36, 0.41, 0.33, 0.37],
-] as const;
-
-/** Signed distance in the cloud's unit frame. The renderer bakes this same
- * hull and its gradient into a small, shared volume, then scales each cell. */
-export function cumulusHull(x: number, y: number, z: number): number {
-  let distance = Infinity;
-  for (const [cx,cy,cz,rx,ry,rz] of CUMULUS_LOBES) {
-    const r = Math.sqrt(((x-cx)/rx)**2 + ((y-cy)/ry)**2 + ((z-cz)/rz)**2);
-    distance = Math.min(distance,(r-1)*Math.min(rx,ry,rz));
+// A horizontal cross-section of each thermal is the union of its puffs. Stamp
+// their rounded upper and lower envelopes once. Centres are continuous random
+// positions, including across the tile seam. Multiple thermals can grow in a
+// group, while whole areas between the groups can remain clear.
+export const FAIR_MID = 1160;
+export function makeCumulusFields(): CloudFields {
+  const n = FIELD_N, step = FIELD_TILE/n, mask = n-1, rng = makeRng(1884);
+  const top = new Float32Array(n*n).fill(-0.15);
+  const base = new Float32Array(n*n).fill(0.15);
+  for (let group=0; group<93; group++) {
+    const gx=rng()*FIELD_TILE, gz=rng()*FIELD_TILE;
+    const scale=600+2100*rng(), count=1+Math.floor(4*rng()*rng());
+    for (let j=0;j<count;j++) {
+      const direction=2*Math.PI*rng(), offset=j ? scale*Math.sqrt(rng()) : 0;
+      const cx=gx+offset*Math.cos(direction), cz=gz+offset*Math.sin(direction);
+      const radius=380+620*rng(), rise=330+600*rng()**1.65;
+      const floor=966+100*rng(), lobes=4+Math.floor(5*rng());
+      for (let k=0;k<lobes;k++) {
+        const angle=rng()*2*Math.PI, radial=k ? Math.sqrt(rng()) : 0;
+        const px=cx+radius*radial*Math.cos(angle), pz=cz+0.85*radius*radial*Math.sin(angle);
+        const rx=radius*(0.39+0.39*rng()), rz=rx*(0.75+0.45*rng());
+        const height=rise*(1-0.52*radial)*(0.78+0.30*rng());
+        const centreY=floor+0.40*height;
+        for (let z=Math.floor((pz-rz)/step);z<=Math.ceil((pz+rz)/step);z++) {
+          for (let x=Math.floor((px-rx)/step);x<=Math.ceil((px+rx)/step);x++) {
+            const r2=(((x+0.5)*step-px)/rx)**2+(((z+0.5)*step-pz)/rz)**2;
+            if (r2>=1) continue;
+            const cap=Math.sqrt(1-r2), i=(z&mask)*n+(x&mask);
+            top[i]=Math.max(top[i],(centreY+0.64*height*cap-FAIR_MID)/1000);
+            base[i]=Math.min(base[i],(Math.max(floor,centreY-0.48*height*cap)-FAIR_MID)/1000);
+          }
+        }
+      }
+    }
   }
-  return distance;
-}
-
-function cellRandom(ix: number, iz: number, salt: number): number {
-  // Exact integer operations in both JS and GLSL (including negative cells).
-  let n = (Math.imul(ix, 1597334677) ^ Math.imul(iz, 3812015801) ^ salt) >>> 0;
-  n = Math.imul(n ^ (n >>> 16), 2246822519) >>> 0;
-  return (n >>> 8) / 16777216;
-}
-
-export function cumulusDistance(x: number, y: number, z: number): number {
-  const ix = Math.floor(x / CUMULUS_CELL), iz = Math.floor(z / CUMULUS_CELL);
-  const a = cellRandom(ix, iz, 19), b = cellRandom(ix, iz, 71), c = cellRandom(ix, iz, 103);
-  const angle = a * 6.283185;
-  const dx = x - (ix + 0.5) * CUMULUS_CELL - (b - 0.5) * 430;
-  const dz = z - (iz + 0.5) * CUMULUS_CELL - (c - 0.5) * 430;
-  const width = 450 + b * 510, height = 290 + c * c * 640;
-  const py = y - (960 + 100 * a);
-  const px = (dx * Math.cos(angle) - dz * Math.sin(angle)) / width;
-  const pz = (dx * Math.sin(angle) + dz * Math.cos(angle)) / width;
-  const dist = cumulusHull(px,py/height,pz) * Math.min(width,height);
-  const texture = Math.sin(dx * 0.016 + dz * 0.008) * Math.sin(py * 0.019 - dz * 0.012);
-  const folds = Math.cos(dz * 0.027 + py * 0.014) * Math.sin(dx * 0.022 - py * 0.018);
-  return Math.max(dist + texture * 29 + folds * 12, -py + 9 * texture);
+  return {cover:base,lump:top,tower:new Float32Array(n*n)};
 }
 
 /** Optical depth at the preset visibility leaves 5% of the original contrast. */
 export const VIS_EXTINCTION = -Math.log(0.05);
 export const FOG_CELL = 800;
-// Inversion-top undulations in metres, carried with the bank [amplitude,kx,kz,phase].
-export const FOG_WAVES = [[12,0.0028,0.0016,0.4],[6,-0.0068,0.0036,1.5],[4,0.011,0.008,0.2]] as const;
 export const FOG_CEILING = 240;
 
 /** Sampled on a fixed lattice. Sheltered depressions retain moisture and the
@@ -415,32 +389,11 @@ export function moistureAt(x: number, z: number, sample: (ix: number, iz: number
 /** x,z are coordinates in the drifting air mass, moisture stays with the land.
  * The same profiles are used by the surface and sky shaders in clouds.ts. */
 export function fogDensity(x: number, y: number, z: number, moisture: number): number {
-  const waves = 0.52 + 0.24 * Math.cos(x * 0.00062 + z * 0.00031)
-    + 0.18 * Math.cos(z * 0.00115 - x * 0.00017) + 0.06 * Math.sin(x * 0.0027 + z * 0.0017);
-  const bank = smoothstep(0.27, 0.76, waves + moisture * 0.24);
-  let ripple = 0;
-  for (const [amp,kx,kz,phase] of FOG_WAVES) ripple += amp*Math.sin(kx*x+kz*z+phase);
-  const top = 40 + (128+ripple)*bank + 50*moisture;
-  return bank * (1 - smoothstep(top - 55, top, y));
+  fogBank(x,z,moisture,bankProfile);
+  return bankProfile.bank*(1-smoothstep(bankProfile.top-55,bankProfile.top,y));
 }
-
-const SHOWER_CELL = 5100;
-export const SHOWER_TILE = SHOWER_CELL * 8;
-
-/** Elongated fallstreaks inside separate shower cells. The renderer samples
- * a filtered tile of this field. Drops, gusts and station reports use it directly. */
-export function rainFootprint(x: number, z: number): number {
-  const ix = Math.floor(x / SHOWER_CELL + 0.5), iz = Math.floor(z / SHOWER_CELL + 0.5);
-  const seed = (ix & 7) + 8 * (iz & 7) + 1;
-  const dx = x - ix * SHOWER_CELL - 360 * Math.sin(seed * 1.39);
-  const dz = z - iz * SHOWER_CELL - 420 * Math.sin(seed * 2.45);
-  const angle = 0.48 + 0.37 * Math.cos(seed * 4.71);
-  const u = dx * Math.cos(angle) + dz * Math.sin(angle);
-  const v = dz * Math.cos(angle) - dx * Math.sin(angle) + 170 * Math.sin(u / 720 + seed);
-  const r = Math.hypot(u / (1920 + 210 * Math.cos(seed)), v / (1250 + 210 * Math.sin(seed)));
-  const fringe = 0.09 * Math.sin(u / 150 + Math.sin(v / 300)) + 0.05 * Math.cos(v / 93 + seed);
-  return 1 - smoothstep(0.68, 1.12, r + fringe * smoothstep(0.32, 0.9, r));
-}
+const bankProfile={bank:0,top:0};
+export const rainFootprint = showerAt;
 
 export interface WindSample { x: number; y: number; z: number }
 

@@ -107,8 +107,11 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
   rays (sky direction or analytic sea intersection). Clear-air radial haze
   still hides the edge of streamed terrain.
 - Fog samples drifting banks and a world-aligned, byte-interpolated terrain
-  moisture lattice. Fair-weather cumulus uses deterministic clusters of
-  ellipsoids. Broken, Overcast and Rain use the shared warped cloud fields.
+  moisture lattice. Fair-weather thermals stamp randomly grouped puffs into
+  upper and lower envelopes, including across tile edges. Regional noise
+  in `weatherPattern.ts` deforms the fields and shapes fog and showers.
+  At altitude Fair and Broken blend into prefiltered projected coverage
+  along the curved distant layer. Keep the coverage channel in the mips.
   Keep CPU density and precipitation queries aligned with the corresponding
   GLSL. Airport reports integrate horizontal range from the runway.
 - The surface wind sets windsocks and runway choice. The flight model
@@ -121,6 +124,9 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
   benchmark and timed redraws from above and below each deck. `--uhd` uses 4K.
   `--motion` uses a landscape phone viewport, measures a full flight, registers
   sky rays across camera shifts and banks, and checks a moving transect.
+  `--survey` photographs the presets at 20,000 ft and measures Fair cloud
+  out to the horizon at 40,000 ft. `--wings` compares the Vector silhouette
+  at two render resolutions against a supersampled reference.
   `--quality=low|medium|high` selects the preset for those benchmarks.
 - ENGINE FAILURES (X; tests/23): `inp.enginesOut` kills engines one at a
   time (No.1 = left first). `spec.engines` / `spec.asymYaw` describe twins;

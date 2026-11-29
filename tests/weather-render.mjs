@@ -13,7 +13,9 @@ const origin = process.env.SIM_ORIGIN ?? 'http://127.0.0.1:4175';
 const uhd = process.argv.includes('--uhd');
 const desktop = uhd || process.argv.includes('--desktop');
 const motion = process.argv.includes('--motion');
-const nativeGpu = desktop || motion || process.argv.includes('--native-gpu');
+const survey = process.argv.includes('--survey');
+const wings = process.argv.includes('--wings');
+const nativeGpu = desktop || motion || survey || wings || process.argv.includes('--native-gpu');
 const profile = await mkdtemp(path.join(tmpdir(), 'slipstream-weather-'));
 const proc = spawn(browser, ['--headless', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
   '--user-data-dir=' + profile, '--window-size=880,540', ...(nativeGpu ? [] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']),
@@ -52,8 +54,16 @@ try {
     }
   };
   const send = (method, params = {}) => new Promise((resolve, reject) => {
-    pending.set(++id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
+    const seq=++id;
+    const timeout=setTimeout(()=>{
+      pending.delete(seq);
+      reject(Error('Browser timed out during '+method+' '+(params.expression??'').slice(0,140)));
+    },120000);
+    pending.set(seq, {
+      resolve:value=>{clearTimeout(timeout);resolve(value);},
+      reject:error=>{clearTimeout(timeout);reject(error);},
+    });
+    ws.send(JSON.stringify({ id:seq, method, params }));
   });
   async function evaluate(expression) {
     const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -62,20 +72,28 @@ try {
   }
   await send('Runtime.enable');
   await send('Page.enable');
+  if (process.argv.includes('--rgba8')) {
+    await send('Page.addScriptToEvaluateOnNewDocument',{source:`{
+      const proto=WebGL2RenderingContext.prototype,get=proto.getExtension;
+      proto.getExtension=function(name) {
+        return name==='EXT_color_buffer_float' ? null : get.call(this,name);
+      };
+    }`});
+  }
   await mkdir('.test-build/weather', { recursive: true });
   const capture = async name => {
     const img = await send('Page.captureScreenshot', { format: 'png' });
     await writeFile('.test-build/weather/' + name + '.png', Buffer.from(img.data, 'base64'));
   };
   if (desktop) await send('Emulation.setDeviceMetricsOverride', { width:uhd ? 3840 : 1920, height:uhd ? 2160 : 1080, deviceScaleFactor:1, mobile:false });
-  if (motion) {
+  if (motion || survey || wings) {
     await send('Emulation.setDeviceMetricsOverride', { width:874,height:402,deviceScaleFactor:3,mobile:true });
     await send('Emulation.setTouchEmulationEnabled', {enabled:true,maxTouchPoints:5});
   }
   let clearReference;
   const quality = process.argv.find(arg=>arg.startsWith('--quality='))?.split('=')[1] ?? 'medium';
   assert.ok(['low','medium','high'].includes(quality));
-  for (const args of (desktop || motion) ? ['clear','fair','rain','overcast','broken','fog'].map(wx => [wx,quality,'cockpit']) : [
+  for (const args of wings ? ['clear','fair'].map(wx=>[wx,quality,'chase']) : (desktop || motion || survey) ? ['clear','fair','rain','overcast','broken','fog'].map(wx => [wx,quality,'cockpit']) : [
     ['fog', 'medium', 'cockpit'], ['fog', 'low', 'chase'], ['fair', 'medium', 'chase'],
     ['broken', 'low', 'chase'], ['rain', 'medium', 'cockpit'], ['overcast', 'low', 'cockpit'], ['clear', 'low', 'chase'],
   ]) {
@@ -83,8 +101,8 @@ try {
     if (process.env.TEST_WEATHER && wx !== process.env.TEST_WEATHER) continue;
     const timeOfDay = wx === 'fog' ? 'dawn' : 'day';
     active = true;
-    const flight = motion ? '&ff=50&ap=1&alt=' + (wx==='fog' ? 460 : 3600) : '&mode=approach';
-    await send('Page.navigate', { url: origin + '/?autofly=1' + flight + '&ac=skylark&tod=' + timeOfDay + '&world=archipelago&seed=1&wind=035,3&wx=' + wx + '&q=' + q + '&cam=' + cam + (q === 'low' ? '&touch=1' : '') });
+    const flight = survey || wings ? '&ff=50&ap=1&alt=6096' : motion ? '&ff=50&ap=1&alt=' + (wx==='fog' ? 460 : 3600) : '&mode=approach';
+    await send('Page.navigate', { url: origin + '/?autofly=1' + flight + '&ac=' + (wings?'vector':'skylark') + '&tod=' + timeOfDay + '&world=archipelago&seed=1&wind=035,3&wx=' + wx + '&q=' + q + '&cam=' + cam + (q === 'low' ? '&touch=1' : '') });
     const deadline = Date.now() + 90000;
     let ready;
     while (!ready && Date.now() < deadline) {
@@ -93,6 +111,109 @@ try {
       if (!ready) await delay(200);
     }
     assert.ok(ready, 'Game reached Final Approach in ' + wx);
+    if (wings) {
+      const stats=await evaluate(`(() => {
+        const g=window.__sim,r=g.renderer,cam=g.flightCam.camera,gl=r.getContext();
+        r.setAnimationLoop(null);
+        const model=g.aircraft.model, p=model.position;
+        cam.position.copy(p);cam.position.y+=6;cam.position.z+=24;cam.lookAt(p);cam.rotateZ(0.15);
+        g.sky.update(cam.position);g.water.update(0,cam.position);
+        const scene=new g.scene.constructor(); scene.background=g.sky.fogColor.clone().setHex(0xffffff);
+        const shape=model.clone();shape.visible=true;scene.add(shape);
+        let Basic;shape.traverse(o=>{if(!Basic && o.material?.isMeshBasicMaterial)Basic=o.material.constructor;});
+        const black=new Basic({color:0,side:2,toneMapped:false});
+        shape.traverse(o=>{if(o.isMesh)o.material=black;});
+        g.deck.watch(scene);
+        function sample(ratio) {
+          r.setPixelRatio(ratio);g.deck.update(cam,26000,96000);g.deck.prepare(r,cam);r.render(scene,cam);
+          const a=new Uint8Array(gl.drawingBufferWidth*gl.drawingBufferHeight*4);
+          gl.readPixels(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight,gl.RGBA,gl.UNSIGNED_BYTE,a);return a;
+        }
+        const ref=sample(3), w=gl.drawingBufferWidth/3,h=gl.drawingBufferHeight/3;
+        const errors=[];
+        for(const ratio of [1,2]) {
+          const a=sample(ratio);let n=0,sum=0;
+          for(let y=0;y<h;y++)for(let x=0;x<w;x++) {
+            let ideal=0,test=0;
+            for(let j=0;j<3;j++)for(let i=0;i<3;i++)ideal+=ref[4*((y*3+j)*3*w+3*x+i)]/9;
+            if(ideal<1 || ideal>254)continue;
+            for(let j=0;j<ratio;j++)for(let i=0;i<ratio;i++)test+=a[4*((y*ratio+j)*ratio*w+ratio*x+i)]/(ratio*ratio);
+            n++;sum+=Math.abs(ideal-test);
+          }
+          errors.push({ratio,edges:n,meanError:Math.round(sum/n)});
+        }
+        black.dispose();r.render(g.scene,cam);
+        return {samples:gl.getParameter(gl.SAMPLES),errors};
+      })()`);
+      console.log('Vector silhouette',wx,JSON.stringify(stats));
+      assert.ok(stats.errors.every(e=>e.edges>100 && Number.isFinite(e.meanError)));
+      await capture('vector-wing-'+wx);
+      const scales=await evaluate(`(() => {
+        const g=window.__sim,r=g.renderer;r.setPixelRatio(g.maxPixelRatio);
+        const hold=(fps,slow,seconds)=>{
+          for(let i=0;i<seconds;i++){g.fps=fps;g.fpsFrames=fps;g.slowFrames=slow;g.adaptResolution(1);}
+          return r.getPixelRatio();
+        };
+        return [g.maxPixelRatio,hold(24,1,4),hold(26,23,3),hold(60,0,14),
+                hold(26,23,3),hold(60,0,14)];
+      })()`);
+      assert.ok(scales[0]===scales[1] && scales[2]<scales[1] && scales[3]===scales[0] &&
+        scales[4]===scales[2] && scales[5]===scales[4], 'adaptive silhouette resolution '+scales);
+      assert.deepEqual(errors,[]);continue;
+    }
+    if (survey) {
+      await evaluate(`(() => {
+        const g=window.__sim; g.renderer.setAnimationLoop(null); g.renderer.setPixelRatio(1);
+        g.terrain.forceFarBuild(-700,2800);
+        document.head.insertAdjacentHTML('beforeend','<style>body * {visibility:hidden} canvas.gl {visibility:visible}</style>');
+        g.deck.setTime(0,0,0); g.sky.setAir(0);
+        if(g.rain) g.rain.lines.visible=false;
+      })()`);
+      for (const [name,pitch] of [['cruise',-0.16],['overhead',-1.45]]) {
+        const spread=await evaluate(`(() => {
+          const g=window.__sim, cam=g.flightCam.camera, r=g.renderer, gl=r.getContext();
+          cam.position.set(-700,6096,2800);cam.lookAt(-180,6096+${pitch}*3000,-200);
+          g.sky.update(cam.position);g.water.update(0,cam.position);
+          g.deck.update(cam,26000,96000);g.deck.prepare(r,cam);r.render(g.scene,cam);
+          // Middle third of the cloud-covered lower half of the cockpit view.
+          // Robust contrast across a typical patch excludes sun, sky and isolated extrema.
+          const w=Math.floor(gl.drawingBufferWidth/3),h=Math.floor(gl.drawingBufferHeight/6);
+          const a=new Uint8Array(w*h*4);gl.readPixels(w,h,w,h,gl.RGBA,gl.UNSIGNED_BYTE,a);
+          const values=[];for(let i=1;i<a.length;i+=4) values.push(a[i]);
+          values.sort((a,b)=>a-b);
+          return values[Math.floor(values.length*.9)]-values[Math.floor(values.length*.1)];
+        })()`);
+        console.log('20,000 ft',wx,name,'central 10–90% contrast',spread);
+        await capture('survey-'+wx+'-'+name);
+        if (wx==='rain' && name==='overhead') assert.ok(spread>=28,'rain hollows disappear from the overhead view');
+      }
+      if (wx==='fair') {
+        const horizon=await evaluate(`(() => {
+          const g=window.__sim,r=g.renderer,gl=r.getContext(),cam=g.flightCam.camera;
+          cam.position.set(-700,12192,2800);
+          const lit=g.deck.uniforms.wxLit.value, original=lit.clone(), results=[];
+          for(const range of [105000,175000,250000]) {
+            const dy=-(12192-1220)/range-range/(2*6371000);
+            cam.lookAt(-700,12192+dy*1000,1800);
+            g.sky.update(cam.position);g.water.update(0,cam.position);
+            const row=()=>{
+              g.deck.update(cam,44000,142000);g.deck.prepare(r,cam);r.render(g.scene,cam);
+              const w=gl.drawingBufferWidth>>1,b=new Uint8Array(w*4);
+              gl.readPixels(w>>1,gl.drawingBufferHeight>>1,w,1,gl.RGBA,gl.UNSIGNED_BYTE,b);return b;
+            };
+            lit.setScalar(1);const bright=row();lit.setScalar(0);const dark=row();
+            let signal=0;for(let i=1;i<bright.length;i+=4)signal+=Math.abs(bright[i]-dark[i]);
+            results.push(Math.round(signal/(bright.length/4)));
+          }
+          lit.copy(original);g.deck.prepare(r,cam);r.render(g.scene,cam);return results;
+        })()`);
+        console.log('40,000 ft Fair cloud signal at 105/175/250 km',horizon);
+        await capture('survey-fair-horizon');
+        assert.ok(horizon.every(value=>value>=2),'Fair weather ended before the distant horizon');
+      }
+      assert.deepEqual(errors,[]);
+      continue;
+    }
     if (motion) {
       const flightPerf = await evaluate(`(async () => {
         const r=window.__sim.renderer, tick=()=>new Promise(resolve=>requestAnimationFrame(resolve));
@@ -118,6 +239,8 @@ try {
         const poses = wx==='fog' ? [[460,-0.075],[170,-0.03]] :
           wx==='rain' ? [[3600,-0.17],[430,0.035]] :
           wx==='fair' ? [[1450,-0.045],[2450,-0.16]] : [[2400,-0.14]];
+        poses.push([6096,-0.32]);
+        if(wx==='fair') poses.push([12192,-0.08]);
         const results = [];
         for (const [y,pitch] of poses) {
           cam.position.set(-700,y,2800);
@@ -125,7 +248,7 @@ try {
           const poseQ = cam.quaternion.clone();
           g.sky.setAir(y<700 && wx!=='fog' ? 1 : 0); g.sky.update(cam.position); sky.position.copy(cam.position);
           g.deck.setTime(0,0,0);
-          const render = () => {g.deck.update(cam,7000,32000); g.deck.prepare(r,cam); r.render(scene,cam);};
+          const render = () => {g.deck.update(cam,y>5000?26000:7000,y>5000?96000:32000); g.deck.prepare(r,cam); r.render(scene,cam);};
           const read = () => {
             render(); const a=new Uint8Array(4*w*h); gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,a); return a;
           };
@@ -197,7 +320,8 @@ try {
       await capture('motion-'+wx+'-'+q);
       for (const sample of series) {
         assert.ok(sample.phaseMean<0.12 && sample.phaseP99<=2 && sample.phaseOutliers<1500, 'view shift: '+JSON.stringify(sample));
-        assert.ok(sample.spikesPerMillion<250 && sample.rollP99<=3, 'flight or bank: '+JSON.stringify(sample));
+        const spikeLimit=wx==='fair' ? 45 : 250;
+        assert.ok(sample.spikesPerMillion<spikeLimit && sample.rollP99<=3, 'flight or bank: '+JSON.stringify(sample));
       }
       assert.deepEqual(errors,[]);
       continue;
