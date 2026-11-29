@@ -15,7 +15,8 @@ const desktop = uhd || process.argv.includes('--desktop');
 const motion = process.argv.includes('--motion');
 const survey = process.argv.includes('--survey');
 const wings = process.argv.includes('--wings');
-const nativeGpu = desktop || motion || survey || wings || process.argv.includes('--native-gpu');
+const bank = process.argv.includes('--bank');
+const nativeGpu = desktop || motion || survey || wings || bank || process.argv.includes('--native-gpu');
 const profile = await mkdtemp(path.join(tmpdir(), 'slipstream-weather-'));
 const proc = spawn(browser, ['--headless', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
   '--user-data-dir=' + profile, '--window-size=880,540', ...(nativeGpu ? [] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']),
@@ -86,14 +87,14 @@ try {
     await writeFile('.test-build/weather/' + name + '.png', Buffer.from(img.data, 'base64'));
   };
   if (desktop) await send('Emulation.setDeviceMetricsOverride', { width:uhd ? 3840 : 1920, height:uhd ? 2160 : 1080, deviceScaleFactor:1, mobile:false });
-  if (motion || survey || wings) {
+  if (motion || survey || wings || bank) {
     await send('Emulation.setDeviceMetricsOverride', { width:874,height:402,deviceScaleFactor:3,mobile:true });
     await send('Emulation.setTouchEmulationEnabled', {enabled:true,maxTouchPoints:5});
   }
   let clearReference;
   const quality = process.argv.find(arg=>arg.startsWith('--quality='))?.split('=')[1] ?? 'medium';
   assert.ok(['low','medium','high'].includes(quality));
-  for (const args of wings ? ['clear','fair'].map(wx=>[wx,quality,'chase']) : (desktop || motion || survey) ? ['clear','fair','rain','overcast','broken','fog'].map(wx => [wx,quality,'cockpit']) : [
+  for (const args of bank ? ['rain','fair'].map(wx=>[wx,quality,'cockpit']) : wings ? ['clear','fair'].map(wx=>[wx,quality,'chase']) : (desktop || motion || survey) ? ['clear','fair','rain','overcast','broken','fog'].map(wx => [wx,quality,'cockpit']) : [
     ['fog', 'medium', 'cockpit'], ['fog', 'low', 'chase'], ['fair', 'medium', 'chase'],
     ['broken', 'low', 'chase'], ['rain', 'medium', 'cockpit'], ['overcast', 'low', 'cockpit'], ['clear', 'low', 'chase'],
   ]) {
@@ -101,7 +102,7 @@ try {
     if (process.env.TEST_WEATHER && wx !== process.env.TEST_WEATHER) continue;
     const timeOfDay = wx === 'fog' ? 'dawn' : 'day';
     active = true;
-    const flight = survey || wings ? '&ff=50&ap=1&alt=6096' : motion ? '&ff=50&ap=1&alt=' + (wx==='fog' ? 460 : 3600) : '&mode=approach';
+    const flight = survey || wings ? '&ff=50&ap=1&alt=6096' : motion || bank ? '&ff=50&ap=1&alt=' + (wx==='fog' ? 460 : 3600) : '&mode=approach';
     await send('Page.navigate', { url: origin + '/?autofly=1' + flight + '&ac=' + (wings?'vector':'skylark') + '&tod=' + timeOfDay + '&world=archipelago&seed=1&wind=035,3&wx=' + wx + '&q=' + q + '&cam=' + cam + (q === 'low' ? '&touch=1' : '') });
     const deadline = Date.now() + 90000;
     let ready;
@@ -111,6 +112,57 @@ try {
       if (!ready) await delay(200);
     }
     assert.ok(ready, 'Game reached Final Approach in ' + wx);
+    if (bank) {
+      const result=await evaluate(`(() => {
+        const g=window.__sim, r=g.renderer, cam=g.flightCam.camera, gl=r.getContext();
+        r.setAnimationLoop(null);
+        const deck=g.deck, size=deck.faceSize;
+        const stats=[];
+        deck.setTime(0,0,0);
+        for (const ratio of [2,1.68,1]) {
+          r.setPixelRatio(ratio);
+          const w=gl.drawingBufferWidth,h=gl.drawingBufferHeight;
+          for (const y of (g.wx.id==='fair' ? [1000,3048,3810,4572] : [3048,3810,4572])) {
+            const read=face=>{
+              deck.faceSize=deck.uniforms.wxFaceSize.value=face;
+              deck.prepare(r,cam);r.render(g.scene,cam);
+              const pixels=new Uint8Array(w*h*4);
+              gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+              return pixels;
+            };
+            // Adding one column and row shifts the sampling lattice nearly half
+            // a texel near face centres. The camera, terrain and sky are identical.
+            let squares=0,n=0,bad=0;
+            const hist=new Uint32Array(256);
+            // At 12,500 ft fly forward at 120 m/s while rolling through
+            // 34–42 degrees. Sample the same path on both weather lattices.
+            const frames=y===3810 ? 8 : 1;
+            for (let frame=0;frame<frames;frame++) {
+              cam.position.set(-700+1.4*frame,y,2800-3.75*frame);
+              cam.lookAt(cam.position.x+1120,y+(y<2000?320:-540),cam.position.z-3000);
+              cam.rotateZ(0.59+0.02*frame);
+              g.sky.update(cam.position);g.water.update(0,cam.position);
+              deck.update(cam,18000,72000);
+              const a=read(size),b=read(size+1);
+              for(let i=1;i<a.length;i+=12) {
+                const e=Math.abs(a[i]-b[i]);
+                hist[e]++;squares+=e*e;if(e>=5) bad++;n++;
+              }
+            }
+            let p999=0,total=hist[0];while(total<n*.999) total+=hist[++p999];
+            stats.push({y,ratio,rms:+Math.sqrt(squares/n).toFixed(3),p999,over4per10k:Math.round(10000*bad/n)});
+          }
+        }
+        return stats;
+      })()`);
+      console.log('Bank sampling',wx,q,JSON.stringify(result));
+      // At Medium the original Rain had 387–458 changed pixels per 10,000
+      // and 28–31 levels at p99.9, at both full and half main resolution.
+      if (q==='medium') for (const sample of result) {
+        assert.ok(sample.p999<=12 && sample.over4per10k<85, 'cloud-grid aliasing: '+JSON.stringify(sample));
+      }
+      assert.deepEqual(errors,[]);continue;
+    }
     if (wings) {
       const stats=await evaluate(`(() => {
         const g=window.__sim,r=g.renderer,cam=g.flightCam.camera,gl=r.getContext();
@@ -148,17 +200,33 @@ try {
       console.log('Vector silhouette',wx,JSON.stringify(stats));
       assert.ok(stats.errors.every(e=>e.edges>100 && Number.isFinite(e.meanError)));
       await capture('vector-wing-'+wx);
-      const scales=await evaluate(`(() => {
-        const g=window.__sim,r=g.renderer;r.setPixelRatio(g.maxPixelRatio);
+      const hud=await evaluate(`(() => {
+        const g=window.__sim,r=g.renderer, label=document.querySelector('#render-scale');
+        g.applyQuality(g.save.quality);
+        const scales=[],labels=[];
         const hold=(fps,slow,seconds)=>{
           for(let i=0;i<seconds;i++){g.fps=fps;g.fpsFrames=fps;g.slowFrames=slow;g.adaptResolution(1);}
-          return r.getPixelRatio();
+          scales.push(r.getPixelRatio());
+          labels.push(label.hidden ? '' : label.innerText.trim().replace(/\\s+/g,' '));
         };
-        return [g.maxPixelRatio,hold(24,1,4),hold(26,23,3),hold(60,0,14),
-                hold(26,23,3),hold(60,0,14)];
+        hold(24,1,4);hold(26,23,3);
+        const box=label.getBoundingClientRect();
+        const controls=[...document.querySelectorAll('#pausebtn,#navwrap,#appanel,#touch button,#touch .tbtn,#touch .stick-zone,#touch .throttle-zone')];
+        const blocked=controls.filter(el=>{
+          const b=el.getBoundingClientRect();
+          return b.width && b.height && box.left<b.right && box.right>b.left && box.top<b.bottom && box.bottom>b.top;
+        }).map(el=>el.id || el.innerText);
+        g.screens.show('pause');const paused=label.hidden;g.screens.show(null);
+        const resumed=!label.hidden;
+        hold(60,0,14);hold(26,23,3);hold(60,0,14);
+        return {scales,labels,paused,resumed,blocked,width:box.width};
       })()`);
-      assert.ok(scales[0]===scales[1] && scales[2]<scales[1] && scales[3]===scales[0] &&
-        scales[4]===scales[2] && scales[5]===scales[4], 'adaptive silhouette resolution '+scales);
+      const {scales,labels}=hud;
+      assert.ok(scales[1]<scales[0] && scales[2]===scales[0] && scales[3]===scales[1] && scales[4]===scales[3]);
+      const expected='AUTO RES '+Math.round(100*scales[1]/scales[0])+'%';
+      assert.deepEqual(labels,['',expected,'',expected,expected]);
+      assert.ok(hud.paused && hud.resumed && hud.width>0);
+      assert.deepEqual(hud.blocked,[]);
       assert.deepEqual(errors,[]);continue;
     }
     if (survey) {

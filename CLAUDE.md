@@ -100,6 +100,10 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
 - Weather rays use a fixed world-direction grid in `weatherAtlas.ts`. Draw
   the visible tiles and their filtering border, then composite at each
   surface distance. Phone and desktop share the selected quality setting.
+  Side faces pack extra elevation samples near the horizon. Trace two
+  sub-rays across a grazing footprint before reconstructing radiance
+  and opacity. The nearby regional warp is cached on a world-fixed 128 m
+  lattice when half-float rendering is available.
   Changing the main drawing resolution must not move the weather grid.
   Keep the solid core of Rain and Overcast opaque when a ray traverses it.
   `CloudDeckView.watch` binds streamed materials on insertion and chains their
@@ -126,7 +130,10 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
   sky rays across camera shifts and banks, and checks a moving transect.
   `--survey` photographs the presets at 20,000 ft and measures Fair cloud
   out to the horizon at 40,000 ft. `--wings` compares the Vector silhouette
-  at two render resolutions against a supersampled reference.
+  at two render resolutions against a supersampled reference and checks the
+  adaptive-resolution HUD through slowdown and recovery. `--bank` measures
+  sensitivity to cloud-grid alignment above Rain and Fair at 10–15k ft
+  and on approach to Fair from below, including fractional render scales.
   `--quality=low|medium|high` selects the preset for those benchmarks.
 - ENGINE FAILURES (X; tests/23): `inp.enginesOut` kills engines one at a
   time (No.1 = left first). `spec.engines` / `spec.asymYaw` describe twins;

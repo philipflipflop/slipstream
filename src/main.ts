@@ -597,6 +597,7 @@ class Game {
     this.deck.setQuality(q);
     this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, q === 'low' ? 1 : 2);
     this.renderer.setPixelRatio(this.maxPixelRatio);
+    this.screens.setRenderScale(1);
     this.slowSeconds = this.fastSeconds = 0;
     this.sinceScaleIncrease = Infinity;
     this.recoverySeconds = 12;
@@ -1167,7 +1168,10 @@ class Game {
       }
     } else return;
     this.slowSeconds = this.fastSeconds = 0;
-    if (next !== current) this.renderer.setPixelRatio(next);
+    if (next !== current) {
+      this.renderer.setPixelRatio(next);
+      this.screens.setRenderScale(next/this.maxPixelRatio);
+    }
   }
 
   private frame(): void {

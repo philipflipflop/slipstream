@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { makeRng } from '../core/math';
 import { AIR_SIZE, airBytes, AIR_GLSL, FOG_PHASE, SHOWER_PHASE } from './weatherPattern';
-import { WeatherAtlas, WEATHER_UV } from './weatherAtlas';
+import { WeatherAtlas, WEATHER_ELEVATION, WEATHER_UV } from './weatherAtlas';
 import type { Quality } from '../save';
 import {
   WeatherPreset, CloudDeck, CloudFields, makeCloudFields, deckDensity, deckSurfaces, fogDensity, rainFootprint,
@@ -13,6 +13,8 @@ import {
 
 const f1 = (v: number): string => v.toFixed(4);
 const fe = (v: number): string => v.toExponential(8);
+const DOMAIN_SIZE = 512;
+const DOMAIN_CELL = 128;
 
 const FIELD_GLSL = /* glsl */ `
   ${AIR_GLSL}
@@ -36,6 +38,30 @@ const FIELD_GLSL = /* glsl */ `
   uniform float wxFogFar;
   uniform float wxPixelAngle;
   uniform int wxBudget;
+  uniform sampler2D wxLocalDomain;
+  uniform vec2 wxDomainCentre;
+  uniform bool wxDomainReady;
+
+  vec3 cloudDomain(vec2 p) {
+    // Many rays visit the same slowly varying air mass. The nearby cache
+    // interpolates it on a world-fixed 128 m grid. Fade back to the exact
+    // field well inside its rim, independent of when the cache recentres.
+    vec2 delta = abs(p-(cameraPosition.xz+wxDrift));
+    float range = max(delta.x,delta.y);
+    if (!wxDomainReady || range>=28000.0) return weatherDomain(p);
+    vec2 grid=(p-wxDomainCentre)/${f1(DOMAIN_CELL)}+${f1(DOMAIN_SIZE/2-0.5)};
+    ivec2 cell=ivec2(floor(grid));
+    vec2 f=fract(grid);
+    // Keep the interpolation in highp. A half-float offset can be several
+    // kilometres, where rounding the interpolated result would move a rim
+    // in metre-sized steps on hardware that filters in half precision.
+    vec3 lo=mix(texelFetch(wxLocalDomain,cell,0).xyz,texelFetch(wxLocalDomain,cell+ivec2(1,0),0).xyz,f.x);
+    vec3 hi=mix(texelFetch(wxLocalDomain,cell+ivec2(0,1),0).xyz,texelFetch(wxLocalDomain,cell+ivec2(1,1),0).xyz,f.x);
+    vec3 local=mix(lo,hi,f.y);
+    local.xy+=p;
+    if (range<=24000.0) return local;
+    return mix(local,weatherDomain(p),smoothstep(24000.0,28000.0,range));
+  }
 
   const float INV_TILE = ${fe(1 / FIELD_TILE)};
   const float TEXEL = ${f1(FIELD_TILE / FIELD_N)};
@@ -59,7 +85,7 @@ const FIELD_GLSL = /* glsl */ `
   // onto the mean surfaces; ht = the top with its full relief (lighting).
   void surf(in vec2 xz, in float lod, in float fl, out float yt, out float yb, out float ht) {
     vec2 q = xz + wxDrift;
-    vec3 field = weatherDomain(q);
+    vec3 field = cloudDomain(q);
     vec2 uv = field.xy * INV_TILE;
     float reg = field.z;
     vec3 a = textureLod(wxField, uv, lod).rgb;
@@ -105,6 +131,11 @@ const FIELD_GLSL = /* glsl */ `
 // resolve runway markings. The long bins resolve distant banks and showers.
 const LOW_BINS = [80, 240, 640, 1400, 3000, 6000, 12000, 64000];
 const LOW_GEOMETRY = /* glsl */ `
+  #ifdef WX_RAIN
+  bool showersHidden() {
+    return cameraPosition.y>=wxDeck.x+wxShape.z+wxShape.w+8.0/wxDeck.w;
+  }
+  #endif
   vec2 lowSegment(float y, float dy) {
     float a = -y / dy;
     #ifdef WX_FOG
@@ -137,7 +168,7 @@ const LOW_TRACE = /* glsl */ `
       light = mix(0.34,0.46+0.29*b,smoothstep(top-85.0,top-10.0,p.y));
       return wxDeck.w*bank*meanDensity(top-p.y-halfDy,top-p.y+halfDy,55.0);
     #else
-      vec2 pAir=weatherDomain(q+wxFallShear*clamp(p.y,0.0,wxDeck.x+wxShape.z)).xy;
+      vec2 pAir=cloudDomain(q+wxFallShear*clamp(p.y,0.0,wxDeck.x+wxShape.z)).xy;
       vec2 axes=mat2(0.88,-0.48,0.48,0.88)*pAir;
       float broad=airNoise(axes/vec2(4900,2800)+vec2(${SHOWER_PHASE})).a;
       vec4 cell=airNoise(mat2(1,-0.38,0.38,1)*axes/vec2(2100,1460));
@@ -183,6 +214,7 @@ const CLOUD_TRACE = /* glsl */ `
   vec4 cloud = vec4(0.0);
   float entry = 300000.0;
   float meanDepth = 300000.0;
+  float surfaceAngle;
 void traceDeck(vec3 d, float limit) {
     vec3 ori = cameraPosition;
     // the stretch of this ray between the lowest base and the highest top
@@ -205,10 +237,7 @@ void traceDeck(vec3 d, float limit) {
       if (tEnd<=t0) return;
     #endif
 
-    // one pixel as a tangent, and how much longer than wide its footprint
-    // on a level surface is (1.8 straight down … 20 at the horizon)
-    float pix = wxPixelAngle;
-    float foot1 = pix * (1.0 + 0.35 / (abs(d.y) + 0.09));
+    float foot1 = surfaceAngle;
     float aoLo = wxDeck.y - wxShape.x;
     float aoK = 1.0 / wxShape.x;   // across the relief of the general top: towers are simply brightest
 
@@ -373,7 +402,7 @@ void traceDeck(vec3 d, float limit) {
     float coverage=0.0;
     for (int i=-1;i<=1;i++) {
       vec2 p=centreXZ+float(i)*extent*d.xz;
-      coverage+=textureLod(wxField,weatherDomain(p).xy*INV_TILE,lod).a/3.0;
+      coverage+=textureLod(wxField,cloudDomain(p).xy*INV_TILE,lod).a/3.0;
     }
     float alpha=(1.0-pow(max(0.0,1.0-coverage),1.0+extent/540.0))*horizon;
     vec3 tint=mix(wxFogColor,wxLit*(0.78+0.14*coverage),exp(-dist/94000.0));
@@ -442,8 +471,8 @@ function fieldTexture(f: CloudFields, deck: CloudDeck, sun: THREE.Vector3): THRE
 // One bounded weather evaluation per view ray, reused across scene materials.
 // RGBA8 is filterable and renderable on WebGL2 without optional extensions.
 const PASS_VERTEX = /* glsl */ `
-  in vec3 weatherDirection;
-  out vec3 direction;
+  in vec4 weatherDirection;
+  out vec4 direction;
   out vec2 plane;
   void main() {
     plane = position.xy;
@@ -462,7 +491,8 @@ const DEPTH_CODEC = /* glsl */ `
   }
 `;
 const PASS_FRAGMENT = /* glsl */ `
-  in vec3 direction;
+  in vec4 direction;
+  ${WEATHER_ELEVATION}
   uniform float wxFloatWeather;
   #ifndef WX_FOG
     layout(location=0) out vec4 radiance;
@@ -476,15 +506,49 @@ const PASS_FRAGMENT = /* glsl */ `
     layout(location=1) out vec4 lowFar;
     layout(location=2) out vec4 fogLight;
   #endif
-  void main() {
-    vec3 d = normalize(direction);
+  #ifndef WX_FOG
+  void sampleDeck(vec3 d) {
+    cloud=vec4(0.0); entry=300000.0; meanDepth=300000.0;
     if (abs(d.y)<1e-5) d.y = d.y<0.0 ? -1e-5 : 1e-5;
     #ifdef WX_PATCHY
       tracePatchy(d);
-    #elif !defined(WX_FOG)
+    #else
       traceDeck(d, 300000.0);
     #endif
-    #if defined(WX_RAIN) || defined(WX_FOG)
+  }
+  #endif
+  void main() {
+    vec3 cube = direction.xyz;
+    if (direction.w>0.5) cube.y=weatherElevation(cube.y);
+    vec3 d = normalize(cube);
+    // Project both edges of this angular texel onto the layer. Filtering
+    // after tracing cannot remove detail that aliased during this projection.
+    vec3 dx=dFdx(d), dy=dFdy(d);
+    vec2 tilt=d.xz*(sign(d.y)/max(abs(d.y),0.018));
+    surfaceAngle=max(length(dx.xz-tilt*dx.y),length(dy.xz-tilt*dy.y));
+    #ifndef WX_FOG
+      // Two quadrature points straddle the pixel along its long projected
+      // axis. Average radiance and opacity before reconstructing the image.
+      vec3 axis = abs(dx.y)>abs(dy.y) ? dx : dy;
+      vec3 offset = axis*(0.288675*(1.0-smoothstep(0.4,0.65,abs(d.y))));
+      sampleDeck(normalize(d-offset));
+      if (abs(d.y)<0.65) {
+        vec4 firstCloud=cloud;
+        vec2 firstDepth=vec2(entry,meanDepth);
+        sampleDeck(normalize(d+offset));
+        vec2 depthsMean=mix(firstDepth,vec2(entry,meanDepth),cloud.a/max(firstCloud.a+cloud.a,1e-8));
+        entry=depthsMean.x;meanDepth=depthsMean.y;
+        cloud=0.5*(firstCloud+cloud);
+      }
+    #endif
+    if (abs(d.y)<1e-5) d.y=d.y<0.0 ? -1e-5 : 1e-5;
+    #ifdef WX_RAIN
+      // From above this height, every ray to a shower first traverses
+      // eight optical depths of solid cloud. Those drops cannot be seen.
+      if (showersHidden()) {
+        lowNear=vec4(0.0); lowFar=vec4(0.0);
+      } else traceLow(d, lowNear, lowFar);
+    #elif defined(WX_FOG)
       traceLow(d, lowNear, lowFar);
     #endif
     #ifdef WX_FOG
@@ -514,6 +578,14 @@ const SHADOW_FRAGMENT = /* glsl */ `
     surf(p,1.5,0.0,yt,yb,ht);
     float shade = smoothstep(0.0,330.0,yt-yb);
     result = vec4(shade);
+  }
+`;
+const DOMAIN_FRAGMENT = /* glsl */ `
+  out vec4 result;
+  void main() {
+    vec2 p=wxDomainCentre+(gl_FragCoord.xy-${f1(DOMAIN_SIZE/2)})*${f1(DOMAIN_CELL)};
+    vec3 field=weatherDomain(p);
+    result=vec4(field.xy-p,field.z,1.0);
   }
 `;
 const COMPOSITE = /* glsl */ `
@@ -566,6 +638,16 @@ const COMPOSITE = /* glsl */ `
         source *= 1.0 - 0.25*weight*texture2D(wxShadow,0.5+p).r;
       }
     #endif
+    #ifndef WX_FOG
+      vec4 cloud = weatherSample(wxCloud,filterWeights);
+    #endif
+    #ifdef WX_RAIN
+      vec4 depths = weatherSample(wxDepths,filterWeights);
+      float front = decodeDistance(depths.rg,cloud.a);
+      vec3 shower = vec3(0.0);
+      float rainInFront = 0.0;
+      if (!showersHidden()) {
+    #endif
     #if defined(WX_FOG) || defined(WX_RAIN)
       vec4 nearDepths = weatherSample(wxLowNear,filterWeights), farDepths = weatherSample(wxLowFar,filterWeights);
       vec2 span = lowSegment(cameraPosition.y,dy);
@@ -575,22 +657,18 @@ const COMPOSITE = /* glsl */ `
         vec3 mist = mix(wxShade,wxLit,clamp(weatherSample(wxFogLighting,filterWeights).r+0.2*sunward,0.0,1.0));
         return wxMix(mist,source,exp(-lowTau));
       #else
-        vec4 depths = weatherSample(wxDepths,filterWeights);
-        vec3 shower = mix(wxShade*vec3(0.48,0.54,0.64), mix(wxFogColor,wxLit,0.35), depths.a);
-        float rainInFront = lowTau;
+        shower = mix(wxShade*vec3(0.48,0.54,0.64), mix(wxFogColor,wxLit,0.35), depths.a);
+        rainInFront = lowTau;
+        if (cloud.a>0.001 && front < min(span.y,distance)) {
+          rainInFront = min(lowTau,opticalDepth(nearDepths,farDepths,span,front)*lampScale);
+          source = wxMix(shower,source,exp(rainInFront-lowTau));
+        }
+      }
       #endif
     #endif
     #ifndef WX_FOG
-      vec4 cloud = weatherSample(wxCloud,filterWeights);
       if (cloud.a>0.001) {
         float opacity = cloud.a;
-        #ifdef WX_RAIN
-          float front = decodeDistance(depths.rg,cloud.a);
-          if (front < min(span.y,distance)) {
-            rainInFront = min(lowTau,opticalDepth(nearDepths,farDepths,span,front)*lampScale);
-            source = wxMix(shower,source,exp(rainInFront-lowTau));
-          }
-        #endif
         if (surface || lamp>0.0) {
           #ifndef WX_RAIN
             vec4 depths = weatherSample(wxDepths,filterWeights);
@@ -643,6 +721,9 @@ export class CloudDeckView {
   private viewport = new THREE.Vector4();
   private viewRays = new THREE.Matrix3();
   private shadowScene?: THREE.Scene;
+  private domainScene?: THREE.Scene;
+  private domainTarget?: THREE.WebGLRenderTarget;
+  private domainCentre = new THREE.Vector2(Infinity,Infinity);
   private shadowTarget?: THREE.WebGLRenderTarget;
   private shadowCentre = new THREE.Vector2(Infinity, Infinity);
   private fallShear = new THREE.Vector2();
@@ -682,6 +763,7 @@ export class CloudDeckView {
       wxBudget: { value: 64 },
       wxRainSigma: { value: VIS_EXTINCTION / wx.vis }, wxPixelAngle: { value: 0.002 },
       wxGrid: { value: new THREE.Vector4(0, 0, this.gridSize, 0) }, wxTerrain: { value: this.gridTexture },
+      wxLocalDomain: { value:null }, wxDomainReady: { value:false }, wxDomainCentre: { value:this.domainCentre },
       wxFallShear: { value: this.fallShear },
       wxFaceSize: { value: this.faceSize }, wxShadowCentre: { value: this.shadowCentre },
       wxViewRays: { value: this.viewRays }, wxFloatWeather: { value: 0 },
@@ -706,11 +788,17 @@ export class CloudDeckView {
     const weatherPass = new THREE.Mesh(this.atlas.geometry,material(LOW_GEOMETRY + LOW_TRACE + CLOUD_TRACE + DEPTH_CODEC + PASS_FRAGMENT));
     weatherPass.frustumCulled = false;
     this.passScene.add(weatherPass);
+    const triangle = new THREE.BufferGeometry();
+    triangle.setAttribute('position', new THREE.Float32BufferAttribute([-1,-1,0, 3,-1,0, -1,3,0],3));
+    if (this.fields) {
+      const mesh=new THREE.Mesh(triangle,material(DOMAIN_FRAGMENT));
+      mesh.frustumCulled=false;
+      this.domainScene=new THREE.Scene();
+      this.domainScene.add(mesh);
+    }
     if (deck.cover < 0.99) {
       this.shadowTarget = new THREE.WebGLRenderTarget(192,192,targetOptions);
       this.uniforms.wxShadow = { value:this.shadowTarget.texture };
-      const triangle = new THREE.BufferGeometry();
-      triangle.setAttribute('position', new THREE.Float32BufferAttribute([-1,-1,0, 3,-1,0, -1,3,0],3));
       const shadowMesh = new THREE.Mesh(triangle,material(SHADOW_FRAGMENT));
       shadowMesh.frustumCulled = false;
       this.shadowScene = new THREE.Scene();
@@ -815,29 +903,33 @@ export class CloudDeckView {
       if (renderer.extensions.has('EXT_color_buffer_float')) {
         for (const tex of this.fieldTarget.textures) tex.type = THREE.HalfFloatType;
         this.uniforms.wxFloatWeather.value = 1;
+        if (this.domainScene) {
+          this.domainTarget = new THREE.WebGLRenderTarget(DOMAIN_SIZE,DOMAIN_SIZE,{
+            type:THREE.HalfFloatType,depthBuffer:false,minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter,
+          });
+        }
       }
     }
     const stride = this.faceSize+4;
     this.fieldTarget.setSize(3*stride,2*stride);
     camera.updateMatrixWorld();
-    // A large triangle's interpolated position can wander by metres on the
-    // coarse-depth path. Use its depth only. Reconstruct its world direction
-    // per pixel, including off-centre projections, just as the water shader does.
-    const vp = renderer.getCurrentViewport(this.viewport);
-    const p = camera.projectionMatrix.elements, m = camera.matrixWorld.elements;
-    const rays = this.viewRays.elements;
-    for (let i=0; i<3; i++) {
-      const right = m[i] / p[0], up = m[i+4] / p[5];
-      rays[i] = 2*right/vp.z;
-      rays[i+3] = 2*up/vp.w;
-      rays[i+6] = right*(p[8]-1) + up*(p[9]-1) - m[i+8] - vp.x*rays[i] - vp.y*rays[i+3];
-    }
     this.atlas.select(camera,this.faceSize);
     this.uniforms.wxPixelAngle.value = 2/this.faceSize;
     const previous = renderer.getRenderTarget();
     // These passes encode measurements. Display dithering here would become
     // a fixed dot pattern once the atlas was magnified or decoded as depth.
     if (this.restoreDither) gl.disable(gl.DITHER);
+    if (this.domainTarget && this.domainScene) {
+      const cx=8192*Math.round((camera.position.x+this.drift.x)/8192);
+      const cz=8192*Math.round((camera.position.z+this.drift.y)/8192);
+      if (cx!==this.domainCentre.x || cz!==this.domainCentre.y) {
+        this.domainCentre.set(cx,cz);
+        renderer.setRenderTarget(this.domainTarget);
+        renderer.render(this.domainScene,camera);
+        this.uniforms.wxLocalDomain.value=this.domainTarget.texture;
+        this.uniforms.wxDomainReady.value=true;
+      }
+    }
     if (this.shadowTarget && this.shadowScene) {
       const cx = 2000*Math.round((camera.position.x+this.drift.x)/2000);
       const cz = 2000*Math.round((camera.position.z+this.drift.y)/2000);
@@ -854,6 +946,18 @@ export class CloudDeckView {
     renderer.autoClear = autoClear;
     renderer.setRenderTarget(previous);
     if (this.restoreDither) gl.enable(gl.DITHER);
+    // Reconstruct each surface ray using the viewport that will draw it.
+    // At fractional pixel ratios setPixelRatio rounds viewport dimensions,
+    // while restoring the drawing buffer after a render pass floors them.
+    const vp = renderer.getCurrentViewport(this.viewport);
+    const p = camera.projectionMatrix.elements, m = camera.matrixWorld.elements;
+    const rays = this.viewRays.elements;
+    for (let i=0; i<3; i++) {
+      const right = m[i] / p[0], up = m[i+4] / p[5];
+      rays[i] = 2*right/vp.z;
+      rays[i+3] = 2*up/vp.w;
+      rays[i+6] = right*(p[8]-1) + up*(p[9]-1) - m[i+8] - vp.x*rays[i] - vp.y*rays[i+3];
+    }
   }
 
   /** Bind once when a streamed object enters the scene, including future

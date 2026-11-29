@@ -94,6 +94,8 @@ export class Screens {
   private jobsEl!: HTMLDivElement;
   private jobLine!: HTMLDivElement;
   private pauseBtn!: HTMLButtonElement;
+  private scaleStatus!: HTMLDivElement;
+  private renderScale = 1;
   private rotateHint!: HTMLDivElement;
   private apPanel!: HTMLDivElement;
   private apVals!: { hdg: HTMLElement; alt: HTMLElement; spd: HTMLElement; vs: HTMLElement };
@@ -146,11 +148,18 @@ export class Screens {
     this.victoryEl.classList.toggle('on', name === 'victory');
     this.jobsEl.classList.toggle('on', name === 'jobs');
     this.pauseBtn.classList.toggle('show', name === null && this.isTouch);
+    this.scaleStatus.hidden = name !== null || this.renderScale >= 1;
     if (name !== null) {
       this.helpEl.classList.remove('on');
       this.settingsEl.classList.remove('on');
       this.apPanel.classList.remove('show'); // flight HUD re-shows it if engaged
     }
+  }
+
+  setRenderScale(scale: number): void {
+    this.renderScale = scale;
+    this.scaleStatus.hidden = this.current !== null || scale >= 1;
+    this.scaleStatus.lastElementChild!.textContent = Math.round(100*scale) + '%';
   }
 
   toast(msg: string, ms = 1800): void {
@@ -828,6 +837,8 @@ export class Screens {
     this.pauseBtn.textContent = '⏸';
     this.pauseBtn.addEventListener('click', () => this.onResume()); // toggles pause via main
     document.body.appendChild(this.pauseBtn);
+    this.scaleStatus = this.el('<div id="render-scale" aria-label="Adaptive render resolution" hidden>AUTO RES<span></span></div>');
+    document.body.appendChild(this.scaleStatus);
 
     this.rotateHint = this.el(`
       <div id="rotate-hint">

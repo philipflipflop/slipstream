@@ -35,7 +35,9 @@ const SKY_VERT = /* glsl */ `
   varying vec3 vDir;
   void main() {
     vDir = normalize(position);
-    vec4 pos = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    // Directions at infinity depend only on rotation. Chase-camera offsets
+    // must not shift a cloud where the dome meets terrain or analytic water.
+    vec4 pos = projectionMatrix * vec4(mat3(viewMatrix) * position, 1.0);
     gl_Position = pos.xyww; // pin to far plane
   }
 `;

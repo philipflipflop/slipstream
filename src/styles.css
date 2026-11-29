@@ -426,6 +426,15 @@ html, body {
 }
 #pausebtn.show { display: grid; }
 
+/* The narrow column below Pause stays clear of the mini-map and touch deck. */
+#render-scale {
+  position: fixed; top: calc(59px + var(--sat)); right: calc(12px + var(--sar));
+  width: 42px; padding: 2px 0; z-index: 41; pointer-events: none; text-align: center;
+  border-radius: 3px; background: rgba(7, 13, 24, .78); color: var(--amber);
+  font: 700 8px/1.25 var(--font-ui); letter-spacing: .04em;
+}
+#render-scale span { display: block; font-size: 11px; font-variant-numeric: tabular-nums; }
+
 /* ---------- touch controls ---------- */
 #touch { position: fixed; inset: 0; z-index: 25; pointer-events: none; display: none; }
 #touch.show { display: block; }
