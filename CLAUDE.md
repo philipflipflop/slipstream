@@ -97,6 +97,9 @@ Cloudflare builds with **npm 10.9.2**; local npm is 11. Two rules:
   the far shell's own limit (tests/22). Above ~1,200 m `visibility()` adds
   height × 17; caps are 74 / 142 / 200 km (`SHELL_PRESETS.fogCap`, bounded
   by the horizon shell's radius, whose vertex count must stay ≤ 65,535).
+- The [weather rendering notes](docs/weather-rendering.md) record the mobile and
+  desktop flight results, the cause of the banked-turn shimmer, how to reproduce
+  the comparison, and the measured behaviour of the Fog preset.
 - Weather rays use a fixed world-direction grid in `weatherAtlas.ts`. Draw
   the visible tiles and their filtering border, then composite at each
   surface distance. Phone and desktop share the selected quality setting.
